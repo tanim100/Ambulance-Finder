@@ -38,9 +38,9 @@ const DEFAULT_SETTINGS = {
   priorityICUOverride: true,
 
   // Pricing
-  baseFareBasic: 500,
-  baseFareAdvanced: 1000,
-  baseFareICU: 4500,
+  baseFareBasic: 1000,
+  baseFareAdvanced: 1500,
+  baseFareICU: 4000,
   ratePerKm: 35,
   nightSurgeMultiplier: 1.25,
 

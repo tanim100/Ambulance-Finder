@@ -1,5 +1,6 @@
 const { Ambulance, Driver, sequelize } = require('../models');
 const { Op } = require('sequelize');
+const { getPaginationParams } = require('../utils/pagination');
 
 /**
  * GET /api/ambulances
@@ -7,14 +8,12 @@ const { Op } = require('sequelize');
  */
 const getAllAmbulances = async (req, res, next) => {
   try {
-    const { status, type, page = 1, limit = 20 } = req.query;
+    const { status, type } = req.query;
     const where = {};
     if (status) where.status = status;
     if (type) where.type = type;
 
-    const parsedLimit = parseInt(limit, 10);
-    const parsedPage = parseInt(page, 10);
-    const offset = (parsedPage - 1) * parsedLimit;
+    const { page, limit, offset, getPaginationMeta } = getPaginationParams(req.query);
 
     const { count, rows: ambulances } = await Ambulance.findAndCountAll({
       where,
@@ -25,22 +24,29 @@ const getAllAmbulances = async (req, res, next) => {
           attributes: ['id', 'licenseNumber', 'isOnline', 'rating'],
         },
       ],
-      limit: parsedLimit,
+      limit,
       offset,
       order: [['createdAt', 'DESC']],
+    });
+
+    // Convert driver objects to safe strings to prevent React "Objects are not valid as a React child" errors
+    const safeAmbulances = (ambulances || []).map((a) => {
+      const plain = a.toJSON ? a.toJSON() : { ...a };
+      const dObj = plain.driver;
+      if (dObj && typeof dObj === 'object') {
+        plain.driver = dObj.name || (dObj.licenseNumber ? `Driver (${dObj.licenseNumber})` : 'Assigned Driver');
+        plain.driverRating = dObj.rating || null;
+        plain.driverOnline = dObj.isOnline || false;
+      }
+      return plain;
     });
 
     return res.status(200).json({
       success: true,
       message: 'Ambulances retrieved successfully',
       data: {
-        ambulances,
-        pagination: {
-          total: count,
-          page: parsedPage,
-          limit: parsedLimit,
-          pages: Math.ceil(count / parsedLimit),
-        },
+        ambulances: safeAmbulances,
+        pagination: getPaginationMeta(count),
       },
     });
   } catch (error) {
@@ -182,10 +188,18 @@ const getAmbulanceById = async (req, res, next) => {
       });
     }
 
+    // Convert driver object to safe string
+    const plain = ambulance.toJSON ? ambulance.toJSON() : { ...ambulance };
+    const dObj = plain.driver;
+    if (dObj && typeof dObj === 'object') {
+      plain.driverDetails = dObj;
+      plain.driver = dObj.name || (dObj.licenseNumber ? `Driver (${dObj.licenseNumber})` : 'Assigned Driver');
+    }
+
     return res.status(200).json({
       success: true,
       message: 'Ambulance retrieved successfully',
-      data: { ambulance },
+      data: { ambulance: plain },
     });
   } catch (error) {
     next(error);

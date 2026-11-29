@@ -192,65 +192,78 @@ export const createUserIcon = () => {
   return cachedUserIcon;
 };
 
-let cachedHospitalIcon = null;
-export const createHospitalIcon = () => {
+const hospitalIconCache = new Map();
+
+export const createHospitalIcon = (name = '', distance = null) => {
   if (typeof window === 'undefined') return null;
-  if (!cachedHospitalIcon) {
-    cachedHospitalIcon = L.divIcon({
-      className: 'custom-hospital-icon',
-      html: `
-        <div style="position: relative; width: 46px; height: 46px; display: flex; align-items: center; justify-content: center;">
-          <!-- Green Emergency Glow Wave -->
-          <div class="animate-radar-sweep" style="
-            position: absolute;
-            width: 44px;
-            height: 44px;
-            background: rgba(16, 185, 129, 0.22);
-            border-radius: 50%;
-          "></div>
 
-          <!-- 3D Medical Cross Core -->
-          <div style="
-            position: relative;
-            background: linear-gradient(135deg, #059669 0%, #047857 100%);
-            border: 2.5px solid #FFFFFF;
-            border-radius: 50%;
-            width: 32px;
-            height: 32px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 16px;
-            box-shadow: 0 4px 14px rgba(5,150,105,0.55);
-            cursor: pointer;
-          ">
-            🏥
-          </div>
+  const shortTag = name
+    ? (name.length > 16 ? name.slice(0, 15) + '…' : name)
+    : 'HOSPITAL ER';
+  const tagWithDist = distance != null ? `${shortTag} • ${distance}km` : shortTag;
+  const cacheKey = tagWithDist;
 
-          <!-- Hospital Tag -->
-          <div style="
-            position: absolute;
-            bottom: -13px;
-            left: 50%;
-            transform: translateX(-50%);
-            background: #047857;
-            color: white;
-            font-size: 8.5px;
-            font-weight: 800;
-            padding: 1.5px 5px;
-            border-radius: 4px;
-            letter-spacing: 0.4px;
-            white-space: nowrap;
-            box-shadow: 0 2px 6px rgba(0,0,0,0.25);
-          ">HOSPITAL ER</div>
-        </div>
-      `,
-      iconSize: [46, 50],
-      iconAnchor: [23, 25],
-      popupAnchor: [0, -25],
-    });
+  if (hospitalIconCache.has(cacheKey)) {
+    return hospitalIconCache.get(cacheKey);
   }
-  return cachedHospitalIcon;
+
+  const icon = L.divIcon({
+    className: 'custom-hospital-icon',
+    html: `
+      <div style="position: relative; width: 46px; height: 46px; display: flex; align-items: center; justify-content: center;">
+        <!-- Green Emergency Glow Wave -->
+        <div class="animate-radar-sweep" style="
+          position: absolute;
+          width: 44px;
+          height: 44px;
+          background: rgba(16, 185, 129, 0.22);
+          border-radius: 50%;
+        "></div>
+
+        <!-- 3D Medical Cross Core -->
+        <div style="
+          position: relative;
+          background: linear-gradient(135deg, #059669 0%, #047857 100%);
+          border: 2.5px solid #FFFFFF;
+          border-radius: 50%;
+          width: 32px;
+          height: 32px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 16px;
+          box-shadow: 0 4px 14px rgba(5,150,105,0.55);
+          cursor: pointer;
+        ">
+          🏥
+        </div>
+
+        <!-- Hospital Tag -->
+        <div style="
+          position: absolute;
+          bottom: -14px;
+          left: 50%;
+          transform: translateX(-50%);
+          background: #047857;
+          color: white;
+          font-size: 8.5px;
+          font-weight: 800;
+          padding: 1.5px 5px;
+          border-radius: 4px;
+          letter-spacing: 0.3px;
+          white-space: nowrap;
+          box-shadow: 0 2px 6px rgba(0,0,0,0.25);
+          border: 1px solid rgba(255,255,255,0.2);
+        ">${tagWithDist}</div>
+      </div>
+    `,
+    iconSize: [46, 52],
+    iconAnchor: [23, 26],
+    popupAnchor: [0, -26],
+  });
+
+  hospitalIconCache.set(cacheKey, icon);
+  return icon;
 };
 
 // ── Smooth 60FPS Animated Marker with requestAnimationFrame Interpolation ──
@@ -347,7 +360,7 @@ function MapFitBounds({ userLocation, driverLocation, hospitalLocation, phaseKey
       }
     }
 
-    const key = `${isHospital ? 'hosp' : 'pickup'}_${validPoints.map(p => `${p[0].toFixed(2)}_${p[1].toFixed(2)}`).join('-')}`;
+    const key = `${isHospital ? 'hosp' : 'pickup'}_${validPoints.map(p => `${p[0].toFixed(4)}_${p[1].toFixed(4)}`).join('-')}`;
     if (lastKeyRef.current === key) return;
     lastKeyRef.current = key;
 
@@ -364,9 +377,38 @@ function MapFitBounds({ userLocation, driverLocation, hospitalLocation, phaseKey
   return null;
 }
 
-// ── Floating In-Map Controller Toolbar ──
-function MapControls({ driverLocation, route, tileStyle, onTileChange }) {
+// ── Reactive Center Controller (Re-centers map when `center` prop updates) ──
+function MapCenterController({ center, hasActiveRoute }) {
   const map = useMap();
+  const lastCenterRef = useRef('');
+
+  useEffect(() => {
+    if (hasActiveRoute) return; // MapFitBounds handles camera during active navigation routes
+    if (!Array.isArray(center) || typeof center[0] !== 'number' || typeof center[1] !== 'number') return;
+
+    const key = `${center[0].toFixed(4)}_${center[1].toFixed(4)}`;
+    if (lastCenterRef.current === key) return;
+    lastCenterRef.current = key;
+
+    try {
+      map.flyTo(center, Math.max(map.getZoom(), 14), { animate: true, duration: 0.6 });
+    } catch {
+      map.setView(center, 14);
+    }
+  }, [center?.[0], center?.[1], hasActiveRoute, map]);
+
+  return null;
+}
+
+// ── Floating In-Map Controller Toolbar ──
+function MapControls({ driverLocation, userLocation, route, tileStyle, onTileChange }) {
+  const map = useMap();
+
+  const handleCenterUser = () => {
+    if (userLocation?.lat && userLocation?.lng) {
+      map.flyTo([userLocation.lat, userLocation.lng], 16, { animate: true, duration: 0.7 });
+    }
+  };
 
   const handleCenterAmbulance = () => {
     if (driverLocation?.lat && driverLocation?.lng) {
@@ -391,6 +433,19 @@ function MapControls({ driverLocation, route, tileStyle, onTileChange }) {
 
   return (
     <div className="absolute bottom-4 right-3 z-[1000] flex flex-col gap-1.5 select-none pointer-events-auto">
+      {/* Center on User / Patient Location */}
+      {userLocation?.lat && userLocation?.lng && (
+        <button
+          type="button"
+          onClick={handleCenterUser}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-white/95 dark:bg-slate-900/95 text-blue-600 dark:text-blue-400 shadow-md border border-gray-200/90 dark:border-slate-700/90 hover:bg-blue-50 dark:hover:bg-slate-800 transition-all active:scale-95"
+          title="Center on My Location"
+        >
+          <span>📍</span>
+          <span>My Location</span>
+        </button>
+      )}
+
       {/* Re-center / Follow Ambulance (Only when active driver route exists) */}
       {driverLocation && route && route.length > 1 && (
         <button
@@ -448,11 +503,13 @@ export default function MapView({
   zoom = 14,
   userLocation = null,
   ambulances = [],
+  hospitals = [],
   driverLocation = null,
   hospitalLocation = null,
   route = null,
   phaseKey = '',
   onAmbulanceClick = null,
+  onHospitalClick = null,
   onLocationSelect = null,
   className = '',
   height = '100%',
@@ -528,9 +585,16 @@ export default function MapView({
           phaseKey={phaseKey}
         />
 
+        {/* Reactive Center Controller for User Location / Card Selection */}
+        <MapCenterController
+          center={center}
+          hasActiveRoute={Boolean(route && route.length > 1)}
+        />
+
         {/* Floating In-Map Camera & Tile Controls */}
         <MapControls
           driverLocation={driverLocation}
+          userLocation={effectiveUserLoc}
           route={route}
           tileStyle={tileStyle}
           onTileChange={setTileStyle}
@@ -617,7 +681,7 @@ export default function MapView({
           </SmoothMarker>
         )}
 
-        {/* Destination Hospital Marker */}
+        {/* Destination Hospital Marker (Single Selected Target) */}
         {hospitalLocation && typeof hospitalLocation.lat === 'number' && typeof hospitalLocation.lng === 'number' && (
           <Marker
             position={[hospitalLocation.lat, hospitalLocation.lng]}
@@ -647,6 +711,59 @@ export default function MapView({
           </Marker>
         )}
 
+        {/* Nearby Emergency Hospitals Fleet with Distance Badges */}
+        {hospitals.map((h, i) => {
+          if (!h.lat || !h.lng) return null;
+          const hospIconWithTag = createHospitalIcon(h.shortName || h.name, h.distance);
+          return (
+            <Marker
+              key={h.id || h._id || `hosp-${i}`}
+              position={[h.lat, h.lng]}
+              icon={hospIconWithTag}
+              eventHandlers={{
+                click: () => onHospitalClick?.(h),
+              }}
+            >
+              <Popup>
+                <div className="text-center p-1.5 min-w-[210px]">
+                  <p className="font-bold text-sm text-emerald-800 flex items-center justify-center gap-1">
+                    🏥 {h.name || 'Emergency Hospital'}
+                  </p>
+                  <p className="text-xs text-gray-500 mt-0.5">{h.area || 'Emergency Department'}</p>
+                  {h.distance !== undefined && (
+                    <div className="my-1.5 inline-flex items-center gap-1 text-xs font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+                      <span>📍 {h.distance} km from you</span>
+                      <span>•</span>
+                      <span>~{h.estimatedTime || Math.round(h.distance * 3.2)} min drive</span>
+                    </div>
+                  )}
+                  {h.emergency && (
+                    <p className="text-[11px] text-emerald-600 font-medium bg-emerald-50/60 p-1 rounded text-left">
+                      🚨 {h.emergency}
+                    </p>
+                  )}
+                  <div className="mt-2.5 flex flex-col gap-1.5">
+                    {h.hotline && (
+                      <a
+                        href={`tel:${h.hotline}`}
+                        className="flex items-center justify-center gap-1 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white py-1.5 px-3 rounded-lg transition"
+                      >
+                        📞 Hotline: {h.hotline}
+                      </a>
+                    )}
+                    <a
+                      href={`/request?destination=${encodeURIComponent(h.name)}&lat=${effectiveUserLoc?.lat || 23.8103}&lng=${effectiveUserLoc?.lng || 90.4125}&pickup=${encodeURIComponent(effectiveUserLoc?.label || '')}`}
+                      className="flex items-center justify-center gap-1 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white py-1.5 px-3 rounded-lg transition shadow-xs"
+                    >
+                      🚑 Request Ambulance Here
+                    </a>
+                  </div>
+                </div>
+              </Popup>
+            </Marker>
+          );
+        })}
+
         {/* Nearby Active Ambulance Fleet with Dynamic Vehicle Badges */}
         {ambulances.map((amb, i) => {
           const vNum = amb.vehicleNumber || `AMB-0${i + 1}`;
@@ -673,6 +790,24 @@ export default function MapView({
                   {amb.distance !== undefined && (
                     <p className="text-blue-600 font-semibold text-xs mt-0.5">📍 {amb.distance} km away</p>
                   )}
+                  <div className="mt-2 pt-2 border-t border-gray-100 flex flex-col gap-1">
+                    {onAmbulanceClick ? (
+                      <button
+                        type="button"
+                        onClick={() => onAmbulanceClick(amb)}
+                        className="w-full flex items-center justify-center gap-1 text-[11px] font-bold bg-rose-600 hover:bg-rose-700 text-white py-1.5 px-3 rounded-lg transition shadow-xs cursor-pointer"
+                      >
+                        🚑 Select / Dispatch This Unit
+                      </button>
+                    ) : (
+                      <a
+                        href={`/request?ambulanceType=${encodeURIComponent(amb.type || 'Basic')}&vehicle=${encodeURIComponent(vNum)}&lat=${effectiveUserLoc?.lat || 23.8103}&lng=${effectiveUserLoc?.lng || 90.4125}`}
+                        className="w-full flex items-center justify-center gap-1 text-[11px] font-bold bg-rose-600 hover:bg-rose-700 text-white py-1.5 px-3 rounded-lg transition shadow-xs text-center"
+                      >
+                        🚑 Request This Ambulance
+                      </a>
+                    )}
+                  </div>
                 </div>
               </Popup>
             </Marker>

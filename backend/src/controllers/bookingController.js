@@ -1,10 +1,31 @@
-const { Booking, Ambulance, Driver, User } = require('../models');
+const { sequelize, Booking, Ambulance, Driver, User } = require('../models');
+const { Op } = require('sequelize');
+const { getPaginationParams } = require('../utils/pagination');
+
+/**
+ * Finite State Machine for valid booking status transitions:
+ * - pending:   -> accepted, cancelled
+ * - accepted:  -> enroute, cancelled
+ * - enroute:   -> arrived, completed, cancelled
+ * - arrived:   -> enroute (heading to hospital ER), completed, cancelled
+ * - completed: -> terminal state (immutable)
+ * - cancelled: -> terminal state (immutable)
+ */
+const VALID_STATUS_TRANSITIONS = {
+  pending: ['accepted', 'cancelled'],
+  accepted: ['enroute', 'cancelled'],
+  enroute: ['arrived', 'completed', 'cancelled'],
+  arrived: ['enroute', 'completed', 'cancelled'],
+  completed: [],
+  cancelled: [],
+};
 
 /**
  * POST /api/bookings
- * Create a new booking (user)
+ * Create a new booking (user) with concurrency control & double-booking prevention
  */
 const createBooking = async (req, res, next) => {
+  const transaction = await sequelize.transaction();
   try {
     const {
       pickupLocation,
@@ -19,15 +40,48 @@ const createBooking = async (req, res, next) => {
     let driverId = null;
 
     if (ambulanceId) {
+      // Pessimistic row-level lock (SELECT ... FOR UPDATE) to prevent race conditions
       ambulance = await Ambulance.findOne({
-        where: { id: ambulanceId, status: 'available' },
+        where: { id: ambulanceId },
         include: [{ model: Driver, as: 'driver' }],
+        lock: transaction.LOCK.UPDATE,
+        transaction,
       });
 
       if (!ambulance) {
-        return res.status(400).json({
+        await transaction.rollback();
+        return res.status(404).json({
           success: false,
-          message: 'Requested ambulance is not available',
+          message: 'Requested ambulance not found',
+          data: null,
+        });
+      }
+
+      if (ambulance.status !== 'available') {
+        await transaction.rollback();
+        return res.status(409).json({
+          success: false,
+          message: 'Requested ambulance is currently busy or already booked. Please choose another ambulance.',
+          data: null,
+        });
+      }
+
+      // Concurrency check: Ensure no other active trip exists for this ambulance
+      const activeTrip = await Booking.findOne({
+        where: {
+          ambulanceId: ambulance.id,
+          status: { [Op.in]: ['pending', 'accepted', 'enroute', 'arrived'] },
+        },
+        lock: transaction.LOCK.UPDATE,
+        transaction,
+      });
+
+      if (activeTrip) {
+        await ambulance.update({ status: 'busy' }, { transaction });
+        await transaction.rollback();
+        return res.status(409).json({
+          success: false,
+          message: 'Requested ambulance is already assigned to an ongoing emergency trip.',
           data: null,
         });
       }
@@ -35,27 +89,31 @@ const createBooking = async (req, res, next) => {
       if (ambulance.driver) {
         driverId = ambulance.driver.id;
       }
+
+      // Atomically mark ambulance as busy within transaction
+      await ambulance.update({ status: 'busy' }, { transaction });
     }
 
-    const booking = await Booking.create({
-      userId: req.user.id,
-      ambulanceId: ambulance ? ambulance.id : null,
-      driverId: driverId || null,
-      pickupAddress: pickupLocation ? pickupLocation.address : 'Emergency Location',
-      pickupLat: pickupLocation ? pickupLocation.lat : 0,
-      pickupLng: pickupLocation ? pickupLocation.lng : 0,
-      destinationAddress: destinationLocation ? destinationLocation.address : null,
-      destinationLat: destinationLocation ? destinationLocation.lat : null,
-      destinationLng: destinationLocation ? destinationLocation.lng : null,
-      patientName,
-      emergencyType,
-      notes,
-      fare: 50.0, // Base emergency dispatch fare
-    });
+    const booking = await Booking.create(
+      {
+        userId: req.user.id,
+        ambulanceId: ambulance ? ambulance.id : null,
+        driverId: driverId || null,
+        pickupAddress: pickupLocation ? pickupLocation.address : 'Emergency Location',
+        pickupLat: pickupLocation ? pickupLocation.lat : 0,
+        pickupLng: pickupLocation ? pickupLocation.lng : 0,
+        destinationAddress: destinationLocation ? destinationLocation.address : null,
+        destinationLat: destinationLocation ? destinationLocation.lat : null,
+        destinationLng: destinationLocation ? destinationLocation.lng : null,
+        patientName,
+        emergencyType,
+        notes,
+        fare: 50.0, // Base emergency dispatch fare
+      },
+      { transaction }
+    );
 
-    if (ambulance) {
-      await ambulance.update({ status: 'busy' });
-    }
+    await transaction.commit();
 
     const fullBooking = await Booking.findByPk(booking.id, {
       include: [
@@ -82,6 +140,9 @@ const createBooking = async (req, res, next) => {
       data: { booking: fullBooking },
     });
   } catch (error) {
+    if (transaction && !transaction.finished) {
+      await transaction.rollback();
+    }
     next(error);
   }
 };
@@ -92,7 +153,7 @@ const createBooking = async (req, res, next) => {
  */
 const getBookings = async (req, res, next) => {
   try {
-    const { status, page = 1, limit = 20 } = req.query;
+    const { status } = req.query;
     const where = {};
 
     if (req.user.role === 'user') {
@@ -107,9 +168,7 @@ const getBookings = async (req, res, next) => {
 
     if (status) where.status = status;
 
-    const parsedLimit = parseInt(limit, 10);
-    const parsedPage = parseInt(page, 10);
-    const offset = (parsedPage - 1) * parsedLimit;
+    const { page, limit, offset, getPaginationMeta } = getPaginationParams(req.query);
 
     const { count, rows: bookings } = await Booking.findAndCountAll({
       where,
@@ -123,7 +182,7 @@ const getBookings = async (req, res, next) => {
           include: [{ model: User, as: 'user', attributes: ['name', 'phone'] }],
         },
       ],
-      limit: parsedLimit,
+      limit,
       offset,
       order: [['createdAt', 'DESC']],
     });
@@ -133,12 +192,7 @@ const getBookings = async (req, res, next) => {
       message: 'Bookings retrieved successfully',
       data: {
         bookings,
-        pagination: {
-          total: count,
-          page: parsedPage,
-          limit: parsedLimit,
-          pages: Math.ceil(count / parsedLimit),
-        },
+        pagination: getPaginationMeta(count),
       },
     });
   } catch (error) {
@@ -172,6 +226,34 @@ const getBookingById = async (req, res, next) => {
       });
     }
 
+    // Authorization check: User can only view their own booking, Driver can only view assigned or unassigned pending, Admin has full access
+    if (req.user.role === 'user') {
+      if (String(booking.userId) !== String(req.user.id)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied. You are not authorized to view this booking.',
+          data: null,
+        });
+      }
+    } else if (req.user.role === 'driver') {
+      const driver = await Driver.findOne({ where: { userId: req.user.id } });
+      const isAssigned = driver && booking.driverId && String(booking.driverId) === String(driver.id);
+      const isPendingUnassigned = !booking.driverId && (booking.status || '').toLowerCase() === 'pending';
+      if (!isAssigned && !isPendingUnassigned) {
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied. You are not authorized to view this booking.',
+          data: null,
+        });
+      }
+    } else if (req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied. You are not authorized to view this booking.',
+        data: null,
+      });
+    }
+
     return res.status(200).json({
       success: true,
       message: 'Booking retrieved successfully',
@@ -184,14 +266,20 @@ const getBookingById = async (req, res, next) => {
 
 /**
  * PUT /api/bookings/:id/status
- * Update booking status
+ * Update booking status with concurrency control against race conditions
  */
 const updateBookingStatus = async (req, res, next) => {
+  const transaction = await sequelize.transaction();
   try {
-    const { status, estimatedTime, fare } = req.body;
+    let { status, estimatedTime, fare } = req.body;
 
-    const booking = await Booking.findByPk(req.params.id);
+    const booking = await Booking.findByPk(req.params.id, {
+      lock: transaction.LOCK.UPDATE,
+      transaction,
+    });
+
     if (!booking) {
+      await transaction.rollback();
       return res.status(404).json({
         success: false,
         message: 'Booking not found',
@@ -199,21 +287,149 @@ const updateBookingStatus = async (req, res, next) => {
       });
     }
 
-    if (status) booking.status = status;
+    // Normalize incoming status
+    let normalizedStatus = status;
+    if (status) {
+      const raw = String(status).trim().toLowerCase();
+      if (raw === 'accepted') normalizedStatus = 'accepted';
+      else if (['enroute', 'en route', 'en-route', 'heading to hospital', 'headingtohospital'].includes(raw)) normalizedStatus = 'enroute';
+      else if (raw === 'arrived') normalizedStatus = 'arrived';
+      else if (raw === 'completed') normalizedStatus = 'completed';
+      else if (['cancelled', 'canceled'].includes(raw)) normalizedStatus = 'cancelled';
+      else if (raw === 'pending') normalizedStatus = 'pending';
+    }
+
+    // Authorization check: Only assigned driver or admin can update booking status
+    if (req.user.role === 'driver') {
+      const driver = await Driver.findOne({ where: { userId: req.user.id }, transaction });
+      if (!driver) {
+        await transaction.rollback();
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied. Driver profile not found.',
+          data: null,
+        });
+      }
+
+      // If the booking is already assigned to a DIFFERENT driver, deny access
+      if (booking.driverId && String(booking.driverId) !== String(driver.id)) {
+        await transaction.rollback();
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied. You are not assigned to this booking.',
+          data: null,
+        });
+      }
+
+      // If the booking is unassigned:
+      // A driver can only update status if they are accepting the booking
+      if (!booking.driverId) {
+        if (normalizedStatus === 'accepted') {
+          // RACE CONDITION CHECK: Ensure booking is still pending and has not been accepted by another driver
+          if (booking.status !== 'pending') {
+            await transaction.rollback();
+            return res.status(409).json({
+              success: false,
+              message: 'This booking has already been accepted by another driver or is no longer available.',
+              data: null,
+            });
+          }
+
+          // RACE CONDITION CHECK: Ensure driver's ambulance is not already busy or double-booked
+          const ambulance = await Ambulance.findOne({
+            where: { driverId: driver.id },
+            lock: transaction.LOCK.UPDATE,
+            transaction,
+          });
+
+          if (ambulance) {
+            const activeTrip = await Booking.findOne({
+              where: {
+                ambulanceId: ambulance.id,
+                status: { [Op.in]: ['accepted', 'enroute', 'arrived'] },
+                id: { [Op.ne]: booking.id },
+              },
+              transaction,
+            });
+
+            if (activeTrip || ambulance.status === 'busy') {
+              await transaction.rollback();
+              return res.status(409).json({
+                success: false,
+                message: 'Your ambulance is already on an active trip. Complete your current trip before accepting another.',
+                data: null,
+              });
+            }
+
+            booking.ambulanceId = ambulance.id;
+            await ambulance.update({ status: 'busy' }, { transaction });
+          }
+
+          booking.driverId = driver.id;
+        } else {
+          await transaction.rollback();
+          return res.status(403).json({
+            success: false,
+            message: 'Access denied. You must accept this booking before updating its status.',
+            data: null,
+          });
+        }
+      }
+    } else if (req.user.role !== 'admin') {
+      await transaction.rollback();
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied. Driver or Admin privileges required.',
+        data: null,
+      });
+    }
+
+    // State Transition Validation
+    const currentStatus = (booking.status || 'pending').toLowerCase();
+
+    // 1. Terminal state check: completed or cancelled bookings cannot be altered
+    if (['completed', 'cancelled'].includes(currentStatus)) {
+      await transaction.rollback();
+      return res.status(400).json({
+        success: false,
+        message: `Cannot update status of a booking that is already ${booking.status}. Completed or cancelled bookings are immutable.`,
+        data: null,
+      });
+    }
+
+    // 2. FSM state transition validity: disallow invalid or backwards jumps
+    if (normalizedStatus && normalizedStatus !== currentStatus) {
+      const allowedNext = VALID_STATUS_TRANSITIONS[currentStatus] || [];
+      if (!allowedNext.includes(normalizedStatus)) {
+        await transaction.rollback();
+        return res.status(400).json({
+          success: false,
+          message: `Invalid booking status transition from '${booking.status}' to '${status}'. Allowed transitions: ${allowedNext.length ? allowedNext.join(', ') : 'none (terminal state)'}.`,
+          data: null,
+        });
+      }
+    }
+
+    if (normalizedStatus) booking.status = normalizedStatus;
     if (estimatedTime !== undefined) booking.estimatedTime = estimatedTime;
     if (fare !== undefined) booking.fare = fare;
 
-    await booking.save();
+    await booking.save({ transaction });
 
     // Release ambulance on completed or cancelled
-    if (['completed', 'cancelled'].includes(status) && booking.ambulanceId) {
-      await Ambulance.update({ status: 'available' }, { where: { id: booking.ambulanceId } });
+    if (['completed', 'cancelled'].includes(normalizedStatus) && booking.ambulanceId) {
+      await Ambulance.update(
+        { status: 'available' },
+        { where: { id: booking.ambulanceId }, transaction }
+      );
     }
 
     // Increment driver trips on completed
-    if (status === 'completed' && booking.driverId) {
-      await Driver.increment('totalTrips', { by: 1, where: { id: booking.driverId } });
+    if (normalizedStatus === 'completed' && booking.driverId) {
+      await Driver.increment('totalTrips', { by: 1, where: { id: booking.driverId }, transaction });
     }
+
+    await transaction.commit();
 
     const updatedBooking = await Booking.findByPk(booking.id, {
       include: [
@@ -235,10 +451,13 @@ const updateBookingStatus = async (req, res, next) => {
 
     return res.status(200).json({
       success: true,
-      message: `Booking status updated to ${status}`,
+      message: `Booking status updated to ${booking.status}`,
       data: { booking: updatedBooking },
     });
   } catch (error) {
+    if (transaction && !transaction.finished) {
+      await transaction.rollback();
+    }
     next(error);
   }
 };
@@ -247,9 +466,15 @@ const updateBookingStatus = async (req, res, next) => {
  * DELETE /api/bookings/:id/cancel
  */
 const cancelBooking = async (req, res, next) => {
+  const transaction = await sequelize.transaction();
   try {
-    const booking = await Booking.findByPk(req.params.id);
+    const booking = await Booking.findByPk(req.params.id, {
+      lock: transaction.LOCK.UPDATE,
+      transaction,
+    });
+
     if (!booking) {
+      await transaction.rollback();
       return res.status(404).json({
         success: false,
         message: 'Booking not found',
@@ -257,19 +482,78 @@ const cancelBooking = async (req, res, next) => {
       });
     }
 
-    if (!['pending', 'accepted'].includes(booking.status)) {
+    // Authorization check: Only booking owner (user), assigned driver, or admin can cancel
+    if (req.user.role === 'user') {
+      if (String(booking.userId) !== String(req.user.id)) {
+        await transaction.rollback();
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied. You are not authorized to cancel this booking.',
+          data: null,
+        });
+      }
+    } else if (req.user.role === 'driver') {
+      const driver = await Driver.findOne({ where: { userId: req.user.id }, transaction });
+      if (!driver || !booking.driverId || String(booking.driverId) !== String(driver.id)) {
+        await transaction.rollback();
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied. You are not assigned to this booking.',
+          data: null,
+        });
+      }
+    } else if (req.user.role !== 'admin') {
+      await transaction.rollback();
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied. You are not authorized to cancel this booking.',
+        data: null,
+      });
+    }
+
+    const currentStatus = (booking.status || '').toLowerCase();
+    if (currentStatus === 'cancelled') {
+      await transaction.rollback();
+      return res.status(200).json({
+        success: true,
+        message: 'Booking is already cancelled',
+        data: { booking },
+      });
+    }
+
+    if (!VALID_STATUS_TRANSITIONS[currentStatus]?.includes('cancelled')) {
+      await transaction.rollback();
       return res.status(400).json({
         success: false,
-        message: `Cannot cancel a booking that is ${booking.status}`,
+        message: `Cannot cancel a booking that is already ${booking.status}. Only bookings in pending, accepted, or enroute states can be cancelled.`,
         data: null,
       });
     }
 
     booking.status = 'cancelled';
-    await booking.save();
+    await booking.save({ transaction });
 
     if (booking.ambulanceId) {
-      await Ambulance.update({ status: 'available' }, { where: { id: booking.ambulanceId } });
+      await Ambulance.update(
+        { status: 'available' },
+        { where: { id: booking.ambulanceId }, transaction }
+      );
+    }
+
+    await transaction.commit();
+
+    // Emit real-time status update to booking room & global channel for drivers
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`booking-${booking.id}`).emit('booking:status', {
+        bookingId: booking.id,
+        status: 'cancelled',
+        updatedAt: new Date().toISOString(),
+      });
+      io.emit('booking:cancelled', {
+        bookingId: booking.id,
+        updatedAt: new Date().toISOString(),
+      });
     }
 
     return res.status(200).json({
@@ -278,6 +562,9 @@ const cancelBooking = async (req, res, next) => {
       data: { booking },
     });
   } catch (error) {
+    if (transaction && !transaction.finished) {
+      await transaction.rollback();
+    }
     next(error);
   }
 };

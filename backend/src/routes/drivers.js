@@ -8,7 +8,9 @@ const {
   updateDriverLocation,
   updateDriverStatus,
 } = require('../controllers/driverController');
+const { updateBookingStatus } = require('../controllers/bookingController');
 const { protect, requireAdmin, requireDriver } = require('../middleware/auth');
+const { validatePagination } = require('../utils/pagination');
 
 const validate = (req, res, next) => {
   const errors = validationResult(req);
@@ -23,7 +25,7 @@ const validate = (req, res, next) => {
 };
 
 // GET /api/drivers — admin only
-router.get('/', protect, requireAdmin, getAllDrivers);
+router.get('/', protect, requireAdmin, validatePagination, getAllDrivers);
 
 // GET /api/drivers/:id
 router.get('/:id', protect, getDriverById);
@@ -54,7 +56,7 @@ router.put(
   updateDriverLocation
 );
 
-// PUT /api/drivers/:id/status — driver or admin
+// PUT & PATCH /api/drivers/:id/status — driver or admin
 router.put(
   '/:id/status',
   protect,
@@ -63,5 +65,17 @@ router.put(
   validate,
   updateDriverStatus
 );
+router.patch(
+  '/:id/status',
+  protect,
+  requireDriver,
+  [body('isOnline').isBoolean().withMessage('isOnline must be a boolean')],
+  validate,
+  updateDriverStatus
+);
+
+// PATCH /api/drivers/booking/:id/status & PUT /api/drivers/booking/:id/status
+router.patch('/booking/:id/status', protect, requireDriver, updateBookingStatus);
+router.put('/booking/:id/status', protect, requireDriver, updateBookingStatus);
 
 module.exports = router;

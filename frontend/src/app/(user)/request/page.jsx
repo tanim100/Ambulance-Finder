@@ -1,7 +1,7 @@
 'use client';
 // src/app/(user)/request/page.jsx — Modern Ambulance Request with Live Reverse Geocoding, Map Picker & Autocomplete
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import dynamic from 'next/dynamic';
 import { MapPin, ArrowLeft, CheckCircle, Navigation, Map, Search, X, Loader2, Sparkles, Building2, Hospital, Phone, ShieldCheck, ChevronDown, Check, Info } from 'lucide-react';
@@ -11,10 +11,13 @@ import Input from '@/components/ui/Input';
 import Select from '@/components/ui/Select';
 import Textarea from '@/components/ui/Textarea';
 import Button from '@/components/ui/Button';
-import AmbulanceTypeSelector from '@/components/ambulance/AmbulanceTypeSelector';
+import AmbulanceTypeSelector, { getEstimatedFare } from '@/components/ambulance/AmbulanceTypeSelector';
 import { bookingAPI } from '@/lib/api';
 import { useGeolocation } from '@/hooks/useGeolocation';
 import { updatePatientLocation, createAmbulanceRequest } from '@/lib/firebaseTracking';
+import { TOP_HOSPITALS, getNearbyHospitals } from '@/lib/hospitalData';
+export { TOP_HOSPITALS };
+import { generateNearbyAmbulances } from '../home/page';
 
 const MapView = dynamic(() => import('@/components/map/MapView'), {
   ssr: false,
@@ -45,153 +48,6 @@ const PRESET_LOCATIONS = [
   { label: 'Mohakhali C/A', address: 'Mohakhali Commercial Area, Dhaka', lat: 23.7788, lng: 90.4032, icon: '🏬' },
 ];
 
-export const TOP_HOSPITALS = [
-  {
-    id: 'dmch',
-    name: 'Dhaka Medical College & Hospital (DMCH)',
-    shortName: 'Dhaka Medical (DMCH)',
-    area: 'Secretariate Rd, Shahbagh, Dhaka',
-    type: 'Government Super-Specialized',
-    emergency: '24/7 Level-1 Trauma, Burn Unit & CCU',
-    hotline: '01711-234567',
-    phone: '02-55165555',
-    icon: '🏥',
-    popular: true,
-  },
-  {
-    id: 'square',
-    name: 'Square Hospitals Ltd.',
-    shortName: 'Square Hospital',
-    area: '18/F Panthapath, Dhaka',
-    type: 'Private Tertiary Care',
-    emergency: '24/7 Emergency, Stroke & Cardiac Center',
-    hotline: '10616',
-    phone: '01713-377775',
-    icon: '🏥',
-    popular: true,
-  },
-  {
-    id: 'evercare',
-    name: 'Evercare Hospital Dhaka',
-    shortName: 'Evercare Hospital',
-    area: 'Plot 81, Block E, Bashundhara R/A, Dhaka',
-    type: 'Private Multi-Disciplinary',
-    emergency: 'JCI Accredited, 24/7 Critical Care & Trauma',
-    hotline: '10678',
-    phone: '09666710678',
-    icon: '🏥',
-    popular: true,
-  },
-  {
-    id: 'united',
-    name: 'United Hospital Gulshan',
-    shortName: 'United Hospital',
-    area: 'Plot 15, Road 71, Gulshan 2, Dhaka',
-    type: 'Private Specialized',
-    emergency: '24/7 Comprehensive Cardiac & ER Care',
-    hotline: '10666',
-    phone: '01914-001234',
-    icon: '🏥',
-    popular: true,
-  },
-  {
-    id: 'bsmmu',
-    name: 'Bangabandhu Sheikh Mujib Medical University (BSMMU)',
-    shortName: 'BSMMU (PG Hospital)',
-    area: 'Shahbagh, Dhaka',
-    type: 'Public Medical University',
-    emergency: 'Super-Specialized Research & Emergency ICU',
-    hotline: '01712-987654',
-    phone: '02-9661051',
-    icon: '🏥',
-    popular: true,
-  },
-  {
-    id: 'birdem',
-    name: 'BIRDEM General Hospital',
-    shortName: 'BIRDEM Hospital',
-    area: '122 Kazi Nazrul Islam Ave, Shahbagh, Dhaka',
-    type: 'Specialized Endocrine & General',
-    emergency: '24/7 ICU, Nephrology & Emergency Triage',
-    hotline: '10615',
-    phone: '02-9661551',
-    icon: '🏥',
-    popular: true,
-  },
-  {
-    id: 'nicvd',
-    name: 'National Institute of Cardiovascular Diseases (NICVD)',
-    shortName: 'NICVD (National Heart)',
-    area: 'Sher-e-Bangla Nagar, Dhaka',
-    type: 'National Apex Cardiac Center',
-    emergency: 'National Emergency Cardiac Cath-Lab & CCU',
-    hotline: '01715-667788',
-    phone: '02-9122560',
-    icon: '❤️',
-    popular: true,
-  },
-  {
-    id: 'nitor',
-    name: 'National Institute of Traumatology & Orthopaedics (NITOR)',
-    shortName: 'NITOR (Pongu / Trauma)',
-    area: 'Sher-e-Bangla Nagar, Dhaka',
-    type: 'Apex Orthopedic & Trauma Center',
-    emergency: '24/7 Emergency Bone & Polytrauma Surgery',
-    hotline: '02-9114075',
-    phone: '02-9114075',
-    icon: '🩹',
-    popular: true,
-  },
-  {
-    id: 'kurmitola',
-    name: 'Kurmitola General Hospital',
-    shortName: 'Kurmitola General',
-    area: 'Dhaka-Mymensingh Rd, Dhaka Cantonment',
-    type: 'Government General Hospital',
-    emergency: '24/7 Acute Trauma & General Emergency Care',
-    hotline: '01769-010200',
-    phone: '02-55067201',
-    icon: '🏥',
-    popular: false,
-  },
-  {
-    id: 'shishu',
-    name: 'Dhaka Shishu (Children) Hospital',
-    shortName: 'Dhaka Shishu Hospital',
-    area: 'Sher-e-Bangla Nagar, Dhaka',
-    type: 'Specialized Pediatric Emergency',
-    emergency: '24/7 Pediatric Emergency & Neonatal ICU',
-    hotline: '02-58153401',
-    phone: '02-58153401',
-    icon: '👶',
-    popular: false,
-  },
-  {
-    id: 'labaid',
-    name: 'Labaid Specialized Hospital',
-    shortName: 'Labaid Hospital',
-    area: 'House 6, Road 4, Dhanmondi, Dhaka',
-    type: 'Private Specialized Cardiac',
-    emergency: '24/7 Cardiac Emergency Unit & CCU',
-    hotline: '10606',
-    phone: '02-9676356',
-    icon: '🏥',
-    popular: false,
-  },
-  {
-    id: 'ibnsina',
-    name: 'Ibn Sina Specialized Hospital',
-    shortName: 'Ibn Sina Hospital',
-    area: 'House 68, Road 15/A, Dhanmondi, Dhaka',
-    type: 'Private Multi-Disciplinary',
-    emergency: '24/7 Emergency, Stroke & Trauma Care',
-    hotline: '10615',
-    phone: '02-9126625',
-    icon: '🏥',
-    popular: false,
-  },
-];
-
 export default function RequestPage() {
   const router = useRouter();
   const { location: currentGeoLoc, getLocation, loading: geoLoading } = useGeolocation();
@@ -202,10 +58,55 @@ export default function RequestPage() {
     pickupLocation: '',
     destination: '',
     notes: '',
-    ambulanceType: 'Basic',
+    ambulanceType: 'Advanced',
   });
+  const [requestMode, setRequestMode] = useState('emergency'); // 'emergency' | 'general'
+  const [scheduleOption, setScheduleOption] = useState('now'); // 'now' | 'scheduled'
+  const [scheduledTime, setScheduledTime] = useState('');
+
+  const handleModeSwitch = (mode) => {
+    setRequestMode(mode);
+    if (mode === 'general') {
+      setForm((p) => ({
+        ...p,
+        emergencyType: 'general',
+        ambulanceType: 'Basic',
+      }));
+    } else {
+      setForm((p) => ({
+        ...p,
+        emergencyType: p.emergencyType === 'general' ? '' : p.emergencyType,
+        ambulanceType: p.ambulanceType === 'Basic' ? 'Advanced' : p.ambulanceType,
+      }));
+    }
+  };
 
   const [pickupCoords, setPickupCoords] = useState({ lat: 23.8103, lng: 90.4125 });
+
+  // Dynamically compute closest hospitals & ambulances strictly around the user's active pickup spot
+  const nearbyHospitals = useMemo(() => {
+    return getNearbyHospitals(pickupCoords.lat, pickupCoords.lng, form.pickupLocation, 25);
+  }, [pickupCoords.lat, pickupCoords.lng, form.pickupLocation]);
+
+  const nearbyAmbulances = useMemo(() => {
+    return generateNearbyAmbulances(pickupCoords.lat, pickupCoords.lng, form.pickupLocation);
+  }, [pickupCoords.lat, pickupCoords.lng, form.pickupLocation]);
+
+  const nearbyCounts = useMemo(() => {
+    const avail = nearbyAmbulances.filter((a) => a.status === 'Available');
+    return {
+      Basic: avail.filter((a) => a.type === 'Basic').length || 1,
+      Advanced: avail.filter((a) => a.type === 'Advanced').length || 1,
+      ICU: avail.filter((a) => a.type === 'ICU').length || 1,
+      totalAvailable: avail.length,
+    };
+  }, [nearbyAmbulances]);
+
+  const estimatedFare = useMemo(
+    () => getEstimatedFare(form.ambulanceType, requestMode),
+    [form.ambulanceType, requestMode]
+  );
+
   const [showMapPicker, setShowMapPicker] = useState(false);
   const [showAreaDropdown, setShowAreaDropdown] = useState(false);
   const [geocodingLoading, setGeocodingLoading] = useState(false);
@@ -242,26 +143,26 @@ export default function RequestPage() {
     setShowHospitalModal(false);
   };
 
-  // Find matched hospital object if any
-  const matchedHospital = TOP_HOSPITALS.find(
+  // Find matched hospital object if any (checked against proximity-calculated list)
+  const matchedHospital = nearbyHospitals.find(
     (h) =>
       form.destination.trim() &&
       (h.name.toLowerCase() === form.destination.trim().toLowerCase() ||
         h.shortName.toLowerCase() === form.destination.trim().toLowerCase() ||
         form.destination.toLowerCase().includes(h.shortName.toLowerCase()) ||
         (form.destination.length > 5 && h.name.toLowerCase().includes(form.destination.toLowerCase())))
-  );
+  ) || TOP_HOSPITALS.find((h) => form.destination.toLowerCase().includes(h.shortName.toLowerCase()));
 
-  // Filtered hospitals based on user search
+  // Filtered hospitals based on user search, prioritized by distance from user's pickup point
   const filteredHospitals = form.destination.trim()
-    ? TOP_HOSPITALS.filter(
+    ? nearbyHospitals.filter(
         (h) =>
           h.name.toLowerCase().includes(form.destination.toLowerCase()) ||
           h.shortName.toLowerCase().includes(form.destination.toLowerCase()) ||
           h.area.toLowerCase().includes(form.destination.toLowerCase()) ||
           h.emergency.toLowerCase().includes(form.destination.toLowerCase())
       )
-    : TOP_HOSPITALS;
+    : nearbyHospitals;
 
   // Reverse geocode coordinates to clean readable address (e.g., "Nikunja 2, Khilkhet, Dhaka")
   const reverseGeocode = useCallback(async (lat, lng) => {
@@ -300,6 +201,10 @@ export default function RequestPage() {
       const dest = params.get('destination') || params.get('hospital');
       if (dest) {
         setForm((prev) => ({ ...prev, destination: dest }));
+      }
+      const modeParam = params.get('mode');
+      if (modeParam === 'general' || modeParam === 'emergency') {
+        handleModeSwitch(modeParam);
       }
       const type = params.get('ambulanceType') || params.get('type');
       if (type) {
@@ -469,6 +374,12 @@ export default function RequestPage() {
     if (!validate()) return;
     setLoading(true);
 
+    // Resolve destination hospital: either specifically matched or the closest auto-triage hospital
+    const targetHosp = matchedHospital || nearbyHospitals[0] || null;
+    const destAddress = targetHosp ? targetHosp.name : (form.destination || 'Nearest General Hospital');
+    const destLat = targetHosp ? targetHosp.lat : (pickupCoords.lat + 0.012);
+    const destLng = targetHosp ? targetHosp.lng : (pickupCoords.lng + 0.008);
+
     const payload = {
       pickupLocation: {
         address: form.pickupLocation,
@@ -476,12 +387,50 @@ export default function RequestPage() {
         lng: pickupCoords.lng,
       },
       destinationLocation: {
-        address: form.destination || 'Nearest General Hospital',
+        address: destAddress,
+        lat: destLat,
+        lng: destLng,
+      },
+      patientName: form.patientName,
+      emergencyType: form.emergencyType || (requestMode === 'general' ? 'general' : 'accident'),
+      requestMode,
+      priorityLevel: requestMode === 'emergency' ? 'critical' : 'standard',
+      estimatedFare,
+      scheduledTime: requestMode === 'general' && scheduleOption === 'scheduled' ? scheduledTime : null,
+      notes: form.notes,
+      ambulanceType: form.ambulanceType,
+    };
+
+    const id = 'req_' + Date.now();
+    setBookingId(id);
+
+    // Cache the active booking in localStorage with exact chosen coordinates
+    const activeBookingData = {
+      id,
+      pickup: {
+        lat: pickupCoords.lat,
+        lng: pickupCoords.lng,
+        address: form.pickupLocation,
+      },
+      destination: targetHosp ? {
+        id: targetHosp.id,
+        name: targetHosp.name,
+        shortName: targetHosp.shortName,
+        lat: targetHosp.lat,
+        lng: targetHosp.lng,
+        hotline: targetHosp.hotline,
+        emergency: targetHosp.emergency,
+        area: targetHosp.area,
+      } : {
+        name: destAddress,
+        lat: destLat,
+        lng: destLng,
       },
       patientName: form.patientName,
       emergencyType: form.emergencyType,
-      notes: form.notes,
       ambulanceType: form.ambulanceType,
+      notes: form.notes,
+      createdAt: Date.now(),
     };
 
     try {
@@ -489,15 +438,29 @@ export default function RequestPage() {
         lat: pickupCoords.lat,
         lng: pickupCoords.lng,
         label: form.pickupLocation,
+        source: 'manual-pin',
+      }));
+      localStorage.setItem('current_active_booking', JSON.stringify(activeBookingData));
+      localStorage.setItem(`booking_${id}`, JSON.stringify(activeBookingData));
+    } catch {}
+
+    try {
+      localStorage.setItem('last_emergency_booking', JSON.stringify({
+        id,
+        pickupLat: pickupCoords.lat,
+        pickupLng: pickupCoords.lng,
+        pickupAddress: form.pickupLocation,
+        destination: destAddress,
+        destinationLat: destLat,
+        destinationLng: destLng,
+        patientName: form.patientName,
+        emergencyType: form.emergencyType,
+        ambulanceType: form.ambulanceType,
       }));
     } catch {}
 
-    const id = 'req_' + Date.now();
-    setBookingId(id);
-
     try {
       // 1. Firebase write — non-blocking with 4s timeout so it never hangs the form
-      //    If Firebase is not configured (no .env.local keys), this resolves instantly
       const firebasePayload = {
         requestId: id,
         pickup: {
@@ -505,21 +468,20 @@ export default function RequestPage() {
           lng: pickupCoords.lng,
           address: form.pickupLocation,
         },
-        destination: matchedHospital ? {
-          name: matchedHospital.name,
-          lat: matchedHospital.lat || 23.8188,
-          lng: matchedHospital.lng || 90.4074,
-          hotline: matchedHospital.hotline || '',
-        } : {
-          name: form.destination || 'Nearest General Hospital (Auto-Triage)',
-          lat: 23.8188,
-          lng: 90.4074,
-          hotline: '',
+        destination: {
+          name: destAddress,
+          lat: destLat,
+          lng: destLng,
+          hotline: targetHosp?.hotline || '',
         },
         patientDetails: {
           name: form.patientName,
           phone: form.phone || '+880 1700-000000',
-          emergencyType: form.emergencyType,
+          emergencyType: form.emergencyType || (requestMode === 'general' ? 'general' : 'accident'),
+          requestMode,
+          priorityLevel: requestMode === 'emergency' ? 'critical' : 'standard',
+          estimatedFare,
+          scheduledTime: requestMode === 'general' && scheduleOption === 'scheduled' ? scheduledTime : null,
           ambulanceType: form.ambulanceType,
           notes: form.notes,
         },
@@ -539,8 +501,22 @@ export default function RequestPage() {
       try {
         const res = await bookingAPI.create(payload);
         const realId = res?.data?.booking?.id || res?.data?.id;
-        if (realId) setBookingId(String(realId));
+        if (realId) {
+          const stringId = String(realId);
+          setBookingId(stringId);
+          activeBookingData.id = stringId;
+          try {
+            localStorage.setItem('current_active_booking', JSON.stringify(activeBookingData));
+            localStorage.setItem(`booking_${stringId}`, JSON.stringify(activeBookingData));
+          } catch {}
+        }
       } catch (backendErr) {
+        if (backendErr?.response?.status === 409) {
+          const errMsg = backendErr.response?.data?.message || 'Selected ambulance is currently busy or already booked. Please choose another ambulance.';
+          setErrors((prev) => ({ ...prev, ambulanceType: errMsg }));
+          setLoading(false);
+          return;
+        }
         console.warn('[Backend booking] using local ID:', backendErr?.message);
       }
 
@@ -626,6 +602,123 @@ export default function RequestPage() {
       {/* Form */}
       <div className="flex-1 max-w-xl mx-auto w-full px-4 py-6">
         <form onSubmit={handleSubmit} className="space-y-5">
+          {/* ── Request Mode Switcher: Emergency SOS vs General Transfer ── */}
+          <div className="bg-white rounded-2xl border border-gray-100 p-4 space-y-3 shadow-2xs">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-gray-900 text-sm">Select Request Type</h2>
+              <span className={`text-[10.5px] font-bold px-2.5 py-0.5 rounded-full ${
+                requestMode === 'emergency'
+                  ? 'bg-red-100 text-red-700'
+                  : 'bg-blue-100 text-blue-700'
+              }`}>
+                {requestMode === 'emergency' ? '🚨 SOS Priority Mode' : '🏥 Standard Transfer Mode'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {/* Emergency Request Card */}
+              <button
+                type="button"
+                onClick={() => handleModeSwitch('emergency')}
+                className={`p-3.5 rounded-2xl border-2 text-left transition-all cursor-pointer ${
+                  requestMode === 'emergency'
+                    ? 'border-red-500 bg-red-50/70 shadow-sm ring-2 ring-red-500/15'
+                    : 'border-gray-200 bg-gray-50/50 hover:border-red-200'
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-bold text-sm text-red-700 flex items-center gap-1.5">
+                    <span>🚨</span>
+                    <span>Emergency Request</span>
+                  </span>
+                  <span className="text-[10px] font-bold bg-red-600 text-white px-2 py-0.5 rounded-full">
+                    URGENT
+                  </span>
+                </div>
+                <p className="text-[11px] text-gray-600 leading-relaxed">
+                  Critical / life-threatening cases. Priority siren dispatch, ICU/Advanced unit & instant nearest ER routing.
+                </p>
+              </button>
+
+              {/* General Request Card */}
+              <button
+                type="button"
+                onClick={() => handleModeSwitch('general')}
+                className={`p-3.5 rounded-2xl border-2 text-left transition-all cursor-pointer ${
+                  requestMode === 'general'
+                    ? 'border-blue-500 bg-blue-50/70 shadow-sm ring-2 ring-blue-500/15'
+                    : 'border-gray-200 bg-gray-50/50 hover:border-blue-200'
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-bold text-sm text-blue-700 flex items-center gap-1.5">
+                    <span>🏥</span>
+                    <span>General Request</span>
+                  </span>
+                  <span className="text-[10px] font-bold bg-blue-600 text-white px-2 py-0.5 rounded-full">
+                    STANDARD
+                  </span>
+                </div>
+                <p className="text-[11px] text-gray-600 leading-relaxed">
+                  Routine checkup, hospital discharge, or non-critical patient transfer. Basic ambulance & optional scheduling.
+                </p>
+              </button>
+            </div>
+
+            {/* Mode Difference Summary Bar */}
+            <div className={`px-3 py-2 rounded-xl text-[11px] font-medium flex items-start gap-2 border ${
+              requestMode === 'emergency'
+                ? 'bg-red-50/60 border-red-200 text-red-800'
+                : 'bg-blue-50/60 border-blue-200 text-blue-800'
+            }`}>
+              <Info size={14} className="shrink-0 mt-0.5" />
+              <span>
+                {requestMode === 'emergency'
+                  ? 'Emergency Mode: Highest driver alert priority, siren-enabled dispatch, and automatic routing to the closest trauma/ER hospital.'
+                  : 'General Mode: Standard queue dispatch for planned/non-critical transport. You can request now or schedule a pickup time below.'}
+              </span>
+            </div>
+
+            {/* Optional Scheduling for General Request */}
+            {requestMode === 'general' && (
+              <div className="pt-1 border-t border-gray-100 space-y-2">
+                <label className="block text-xs font-semibold text-gray-700">Pickup Timing</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setScheduleOption('now')}
+                    className={`py-2 px-3 rounded-xl text-xs font-semibold border transition ${
+                      scheduleOption === 'now'
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                    }`}
+                  >
+                    ⚡ Standard Now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScheduleOption('scheduled')}
+                    className={`py-2 px-3 rounded-xl text-xs font-semibold border transition ${
+                      scheduleOption === 'scheduled'
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                    }`}
+                  >
+                    📅 Schedule Time
+                  </button>
+                </div>
+                {scheduleOption === 'scheduled' && (
+                  <input
+                    type="datetime-local"
+                    value={scheduledTime}
+                    onChange={(e) => setScheduledTime(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                )}
+              </div>
+            )}
+          </div>
+
           {/* Patient info */}
           <div className="bg-white rounded-2xl border border-gray-100 p-4 space-y-4">
             <h2 className="font-bold text-gray-800 text-sm">Patient Details</h2>
@@ -639,9 +732,9 @@ export default function RequestPage() {
               required
             />
             <Select
-              label="Emergency Type"
+              label={requestMode === 'emergency' ? 'Emergency Nature' : 'Transfer / Visit Reason'}
               name="emergencyType"
-              placeholder="Select emergency nature"
+              placeholder={requestMode === 'emergency' ? 'Select emergency nature' : 'Select reason for transfer'}
               value={form.emergencyType}
               onChange={handleChange}
               options={EMERGENCY_TYPES}
@@ -742,7 +835,7 @@ export default function RequestPage() {
                 </span>
               </div>
               <span className="text-emerald-700 font-bold shrink-0 bg-emerald-100/60 px-2 py-0.5 rounded-md text-[10px]">
-                ⚡ 4 Ambulances Nearby (~4 min away)
+                ⚡ {nearbyAmbulances.length} Ambulances • {nearbyHospitals.length} Hospitals Nearby
               </span>
             </div>
 
@@ -795,7 +888,12 @@ export default function RequestPage() {
                   <MapView
                     center={[pickupCoords.lat, pickupCoords.lng]}
                     userLocation={pickupCoords}
+                    ambulances={nearbyAmbulances}
+                    hospitals={nearbyHospitals}
                     onLocationSelect={handleMapPin}
+                    onHospitalClick={(h) => {
+                      selectHospital(h);
+                    }}
                     zoom={15}
                     height="100%"
                   />
@@ -891,11 +989,11 @@ export default function RequestPage() {
                   className="text-xs text-emerald-600 hover:text-emerald-700 font-semibold flex items-center gap-1 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-100 transition-all active:scale-95"
                 >
                   <Hospital size={12} />
-                  <span>Browse Hospitals ({TOP_HOSPITALS.length})</span>
+                  <span>Browse Hospitals ({nearbyHospitals.length})</span>
                 </button>
               </div>
 
-              {/* Quick Hospital Preset Chips */}
+              {/* Quick Hospital Preset Chips (Prioritized by proximity from pickup spot) */}
               <div className="flex items-center gap-1.5 overflow-x-auto pb-2 scrollbar-hide">
                 <button
                   type="button"
@@ -908,20 +1006,28 @@ export default function RequestPage() {
                 >
                   🚑 Nearest Emergency ER (Auto)
                 </button>
-                {TOP_HOSPITALS.filter((h) => h.popular).map((h) => {
+                {nearbyHospitals.slice(0, 7).map((h) => {
                   const isSelected = form.destination === h.name;
                   return (
                     <button
                       key={h.id}
                       type="button"
                       onClick={() => selectHospital(h)}
-                      className={`shrink-0 text-[11px] font-medium px-2.5 py-1 rounded-lg border transition-all active:scale-95 ${
+                      className={`shrink-0 text-[11px] font-medium px-2.5 py-1 rounded-lg border transition-all active:scale-95 flex items-center gap-1 ${
                         isSelected
                           ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm font-bold'
                           : 'bg-gray-50 hover:bg-emerald-50 text-gray-700 border-gray-200 hover:border-emerald-200'
                       }`}
                     >
-                      {h.icon} {h.shortName}
+                      <span>{h.icon}</span>
+                      <span>{h.shortName || h.name}</span>
+                      {h.distance !== undefined && (
+                        <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+                          isSelected ? 'bg-white/25 text-white' : 'bg-emerald-100 text-emerald-800'
+                        }`}>
+                          {h.distance}km
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -998,7 +1104,14 @@ export default function RequestPage() {
                             <span className="text-base shrink-0 mt-0.5">{h.icon}</span>
                             <div className="min-w-0">
                               <p className="font-bold text-gray-900 truncate">{h.name}</p>
-                              <p className="text-[11px] text-gray-500 truncate">📍 {h.area}</p>
+                              <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                                {h.distance !== undefined && (
+                                  <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100/70 px-1.5 py-0.2 rounded">
+                                    📍 {h.distance} km (~{h.estimatedTime}m)
+                                  </span>
+                                )}
+                                <span className="text-[11px] text-gray-500 truncate">{h.area}</span>
+                              </div>
                               <p className="text-[11px] text-emerald-700 font-medium mt-0.5">⚡ {h.emergency}</p>
                             </div>
                           </div>
@@ -1077,9 +1190,16 @@ export default function RequestPage() {
 
           {/* Ambulance selector */}
           <div className="bg-white rounded-2xl border border-gray-100 p-4 space-y-3">
-            <h2 className="font-bold text-gray-800 text-sm">Ambulance Category</h2>
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-gray-800 text-sm">Ambulance Category</h2>
+              <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200">
+                🟢 {nearbyCounts.totalAvailable} Units Ready Near You
+              </span>
+            </div>
             <AmbulanceTypeSelector
               selected={form.ambulanceType}
+              requestMode={requestMode}
+              nearbyCounts={nearbyCounts}
               onChange={(val) => {
                 setForm((p) => ({ ...p, ambulanceType: val }));
                 if (errors.ambulanceType) setErrors((p) => ({ ...p, ambulanceType: '' }));
@@ -1104,15 +1224,49 @@ export default function RequestPage() {
             />
           </div>
 
+          {/* Estimated Fare & Response Summary */}
+          <div className={`rounded-2xl p-4 border flex items-center justify-between ${
+            requestMode === 'emergency'
+              ? 'bg-red-50/80 border-red-200'
+              : 'bg-blue-50/80 border-blue-200'
+          }`}>
+            <div>
+              <p className="text-xs font-semibold text-gray-600">
+                {requestMode === 'emergency' ? '⚡ Priority Emergency Dispatch' : '🏥 Standard General Transfer'}
+              </p>
+              <p className={`text-xs font-bold mt-0.5 ${
+                requestMode === 'emergency' ? 'text-red-700' : 'text-blue-700'
+              }`}>
+                {requestMode === 'emergency'
+                  ? `Fastest Response: 3–5 min • ${nearbyCounts.totalAvailable} nearby ambulances ready`
+                  : `Standard Response: 12–18 min • ${nearbyCounts.totalAvailable} nearby ambulances ready`}
+              </p>
+            </div>
+            <div className="text-right shrink-0">
+              <span className="text-[10px] text-gray-500 block font-semibold uppercase">Estimated Fare</span>
+              <span className={`text-lg font-black ${
+                requestMode === 'emergency' ? 'text-red-700' : 'text-blue-700'
+              }`}>
+                BDT {estimatedFare.toLocaleString()}
+              </span>
+            </div>
+          </div>
+
           {/* Submit */}
           <Button
             type="submit"
             fullWidth
             size="xl"
             loading={loading}
-            className="shadow-xl shadow-primary-500/25"
+            className={`shadow-xl ${
+              requestMode === 'emergency'
+                ? 'shadow-red-500/25 bg-red-600 hover:bg-red-700'
+                : 'shadow-blue-500/25 bg-blue-600 hover:bg-blue-700'
+            }`}
           >
-            🚨 Request Ambulance Now
+            {requestMode === 'emergency'
+              ? `🚨 Dispatch Emergency Ambulance Now (BDT ${estimatedFare.toLocaleString()})`
+              : `🏥 Book General Ambulance (BDT ${estimatedFare.toLocaleString()})`}
           </Button>
         </form>
       </div>
@@ -1161,9 +1315,9 @@ export default function RequestPage() {
               </button>
             </div>
 
-            {/* Hospital Directory List */}
+            {/* Hospital Directory List (Prioritized by proximity from pickup spot) */}
             <div className="flex-1 overflow-y-auto p-4 space-y-2.5 divide-y divide-gray-50">
-              {TOP_HOSPITALS.map((h) => {
+              {nearbyHospitals.map((h) => {
                 const isSelected = form.destination === h.name;
                 return (
                   <div
@@ -1184,6 +1338,14 @@ export default function RequestPage() {
                             {h.type}
                           </span>
                         </div>
+                        {h.distance !== undefined && (
+                          <p className="text-xs text-emerald-800 font-bold mt-0.5 flex items-center gap-1">
+                            <span>📍</span>
+                            <span>{h.distance} km from your pickup point</span>
+                            <span>•</span>
+                            <span>~{h.estimatedTime} min drive</span>
+                          </p>
+                        )}
                         <p className="text-xs text-gray-500 mt-0.5">📍 {h.area}</p>
                         <p className="text-xs text-emerald-700 font-medium mt-1">🚨 {h.emergency}</p>
                         {h.hotline && (
@@ -1217,7 +1379,7 @@ export default function RequestPage() {
 
             {/* Modal Footer */}
             <div className="p-4 border-t border-gray-100 bg-gray-50 flex items-center justify-between text-xs text-gray-500">
-              <span>{TOP_HOSPITALS.length} major hospitals connected with 24/7 ER units</span>
+              <span>{nearbyHospitals.length} emergency hospitals connected around your pickup point</span>
               <button
                 type="button"
                 onClick={() => setShowHospitalModal(false)}

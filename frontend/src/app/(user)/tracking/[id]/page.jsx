@@ -1,6 +1,6 @@
 // src/app/(user)/tracking/[id]/page.jsx
 'use client';
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
@@ -16,6 +16,7 @@ import {
   updateUserLiveLocation,
   completeOrCancelTrip,
 } from '@/lib/firebaseTracking';
+import { getNearbyHospitals, TOP_HOSPITALS, fetchRealNearbyHospitals, generateNearbyAmbulances } from '@/lib/hospitalData';
 import { Play, Pause, RotateCcw, Navigation, CheckCircle2, Phone, Hospital, ChevronRight, AlertCircle } from 'lucide-react';
 
 // Leaflet map — no SSR
@@ -23,64 +24,8 @@ const MapComponent = dynamic(() => import('@/components/map/MapComponent'), { ss
 
 const STATUS_STEPS = ['Pending', 'Accepted', 'En Route', 'Arrived', 'Heading to Hospital', 'Completed'];
 
-// Major Connected Emergency Hospitals with Exact Coordinates
-const NEARBY_HOSPITALS = [
-  {
-    id: 'kurmitola',
-    name: 'Kurmitola General Hospital',
-    shortName: 'Kurmitola Hospital',
-    area: 'Dhaka Cantonment / Airport Rd',
-    lat: 23.8188,
-    lng: 90.4074,
-    hotline: '01769-010200',
-    emergency: '24/7 Acute Trauma & General Emergency Unit',
-    popular: true,
-  },
-  {
-    id: 'evercare',
-    name: 'Evercare Hospital Dhaka',
-    shortName: 'Evercare Hospital',
-    area: 'Plot 81, Block E, Bashundhara R/A',
-    lat: 23.8105,
-    lng: 90.4312,
-    hotline: '10678',
-    emergency: 'JCI Accredited, 24/7 Critical Care & Trauma',
-    popular: true,
-  },
-  {
-    id: 'united',
-    name: 'United Hospital Gulshan',
-    shortName: 'United Hospital',
-    area: 'Plot 15, Road 71, Gulshan 2',
-    lat: 23.7997,
-    lng: 90.4137,
-    hotline: '10666',
-    emergency: '24/7 Comprehensive Cardiac & ER Center',
-    popular: true,
-  },
-  {
-    id: 'dmch',
-    name: 'Dhaka Medical College Hospital (DMCH)',
-    shortName: 'Dhaka Medical (DMCH)',
-    area: 'Secretariate Rd, Shahbagh',
-    lat: 23.7258,
-    lng: 90.3975,
-    hotline: '01711-234567',
-    emergency: 'Level-1 Apex Emergency, Burn Unit & ICU',
-    popular: true,
-  },
-  {
-    id: 'square',
-    name: 'Square Hospitals Ltd.',
-    shortName: 'Square Hospital',
-    area: '18/F Panthapath, Dhaka',
-    lat: 23.7531,
-    lng: 90.3817,
-    hotline: '10616',
-    emergency: '24/7 Stroke, Trauma & Cardiac Center',
-    popular: false,
-  },
-];
+// Fallback hospital reference
+const DEFAULT_HOSPITAL = TOP_HOSPITALS[0];
 
 // Helper to calculate distance in km (Haversine formula)
 function calculateDistance(lat1, lon1, lat2, lon2) {
@@ -98,11 +43,25 @@ function calculateDistance(lat1, lon1, lat2, lon2) {
   return R * c;
 }
 
-// Get user's current GPS location with high accuracy
+// Get user's current GPS location with high accuracy, falling back to saved user_last_location
+function getSavedLastLocation() {
+  if (typeof window === 'undefined') return null;
+  try {
+    const saved = localStorage.getItem('user_last_location');
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (typeof parsed?.lat === 'number' && typeof parsed?.lng === 'number') {
+        return { lat: parsed.lat, lng: parsed.lng, label: parsed.label };
+      }
+    }
+  } catch {}
+  return null;
+}
+
 function getUserCurrentLocation() {
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || !navigator?.geolocation) {
-      resolve(null);
+      resolve(getSavedLastLocation());
       return;
     }
 
@@ -113,7 +72,7 @@ function getUserCurrentLocation() {
       () => {
         navigator.geolocation.getCurrentPosition(
           (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
-          () => resolve(null),
+          () => resolve(getSavedLastLocation()),
           { enableHighAccuracy: false, timeout: 8000, maximumAge: 30000 }
         );
       },
@@ -134,9 +93,49 @@ export default function TrackingPage() {
 
   // Trip Phase: 'pickup' (Driver -> Patient) or 'hospital' (Patient -> Hospital)
   const [tripPhase, setTripPhase] = useState('pickup');
-  const [selectedHospital, setSelectedHospital] = useState(NEARBY_HOSPITALS[0]);
+  const [selectedAmbulanceUnit, setSelectedAmbulanceUnit] = useState(null);
+  const [osmHospitals, setOsmHospitals] = useState([]);
+  const nearbyHospitals = useMemo(() => {
+    if (osmHospitals.length > 0) return osmHospitals;
+    return getNearbyHospitals(patientPos?.lat ?? 23.8103, patientPos?.lng ?? 90.4125, pickupAddress, 10);
+  }, [osmHospitals, patientPos?.lat, patientPos?.lng, pickupAddress]);
+  const [selectedHospital, setSelectedHospital] = useState(DEFAULT_HOSPITAL);
+  const hasExplicitHospitalRef = useRef(false);
+
+  // Dynamic nearby ambulance fleet situated around patient pickup location
+  const nearbyAmbulances = useMemo(() => {
+    const lat = patientPos?.lat ?? userCurrentPos?.lat ?? 23.8103;
+    const lng = patientPos?.lng ?? userCurrentPos?.lng ?? 90.4125;
+    return generateNearbyAmbulances(lat, lng, pickupAddress);
+  }, [patientPos?.lat, patientPos?.lng, userCurrentPos?.lat, userCurrentPos?.lng, pickupAddress]);
+
+  // Fetch real nearby OSM hospitals around patient location
+  useEffect(() => {
+    if (patientPos?.lat && patientPos?.lng) {
+      fetchRealNearbyHospitals(patientPos.lat, patientPos.lng, pickupAddress, 5000).then((list) => {
+        if (Array.isArray(list) && list.length > 0) {
+          setOsmHospitals(list);
+        }
+      });
+    }
+  }, [patientPos?.lat, patientPos?.lng, pickupAddress]);
+
+  // Keep default destination hospital synced to the nearest hospital around user's actual location
+  useEffect(() => {
+    if (!hasExplicitHospitalRef.current && nearbyHospitals.length > 0 && patientPos) {
+      setSelectedHospital(nearbyHospitals[0]);
+    }
+  }, [nearbyHospitals, patientPos]);
   const [roadRoute, setRoadRoute] = useState(null);
   const [roadStats, setRoadStats] = useState({ distanceKm: null, durationMin: null });
+
+  // Dynamic nearby hospitals strictly calculated from patient's actual pickup location
+  const nearbyHospitalsList = useMemo(() => {
+    if (patientPos && typeof patientPos.lat === 'number' && typeof patientPos.lng === 'number') {
+      return getNearbyHospitals(patientPos.lat, patientPos.lng, pickupAddress, 8);
+    }
+    return TOP_HOSPITALS.slice(0, 8);
+  }, [patientPos?.lat, patientPos?.lng, pickupAddress]);
 
   // Live simulation states
   const [isSimulating, setIsSimulating] = useState(false);
@@ -147,17 +146,22 @@ export default function TrackingPage() {
   const hasInitializedDriverRef = useRef(false);
 
   // Initialize realistic starting driver position once patientPos is known (Runs ONCE safely)
+  // Ensures the ambulance is placed ~1.2 km away from patient's ACTUAL pickup spot
   useEffect(() => {
     if (!hasInitializedDriverRef.current && patientPos) {
       hasInitializedDriverRef.current = true;
       setDriverPos((prev) => {
-        if (prev) return prev;
+        if (prev) {
+          const d = calculateDistance(prev.lat, prev.lng, patientPos.lat, patientPos.lng);
+          if (d && d < 5.0) return prev;
+        }
         return { lat: patientPos.lat - 0.008, lng: patientPos.lng + 0.010 };
       });
     }
   }, [patientPos]);
 
   const [loading, setLoading] = useState(true);
+  const [authError, setAuthError] = useState(null);
   const [cancelling, setCancelling] = useState(false);
   const [liveStreamStatus, setLiveStreamStatus] = useState({
     active: false,
@@ -168,15 +172,13 @@ export default function TrackingPage() {
 
   const socketRef = useRef(null);
 
-  // ── 1. Get user's current live GPS position ──
+  // ── 1. Device GPS for local reference (NEVER overwrite booking pickup location) ──
   useEffect(() => {
     let watchId = null;
     if (navigator?.geolocation) {
       getUserCurrentLocation().then((loc) => {
         if (loc) {
           setUserCurrentPos(loc);
-          updatePatientLocation(id || 'active_trip', { lat: loc.lat, lng: loc.lng, address: 'Live User GPS' });
-          try { localStorage.setItem('user_last_location', JSON.stringify(loc)); } catch {}
         }
       });
 
@@ -184,8 +186,6 @@ export default function TrackingPage() {
         (pos) => {
           const loc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
           setUserCurrentPos(loc);
-          updatePatientLocation(id || 'active_trip', { lat: loc.lat, lng: loc.lng, address: 'Live User GPS' });
-          try { localStorage.setItem('user_last_location', JSON.stringify(loc)); } catch {}
         },
         () => {},
         { enableHighAccuracy: true, timeout: 10000, maximumAge: 5000 }
@@ -220,58 +220,122 @@ export default function TrackingPage() {
     } catch {}
   }, []);
 
-  // ── 3. Load booking ──
+  // ── 3. Load booking with LocalStorage & DB Synchronization (Zero Fake Location Default) ──
   useEffect(() => {
     const loadBooking = async () => {
       try {
-        const res = await bookingAPI.getById(id);
-        const b = res.data?.booking || res.data?.data || res.data;
-        setBooking(b);
+        // Read any cached booking from localStorage first for instant accurate synchronization
+        let cached = null;
+        try {
+          const byId = id ? localStorage.getItem(`booking_${id}`) : null;
+          const current = localStorage.getItem('current_active_booking');
+          const raw = byId || current;
+          if (raw) cached = JSON.parse(raw);
+        } catch {}
 
-        if (b.pickupAddress && !b.pickupAddress.includes('Patient Pickup')) {
-          setPickupAddress(b.pickupAddress);
+        let userLastLoc = null;
+        try {
+          const rawLoc = localStorage.getItem('user_last_location');
+          if (rawLoc) userLastLoc = JSON.parse(rawLoc);
+        } catch {}
+
+        let b = null;
+        try {
+          const res = await bookingAPI.getById(id);
+          b = res.data?.booking || res.data?.data || res.data;
+        } catch (apiErr) {
+          // If ID is local / mock or unauthenticated, use cached
         }
 
-        if (b.destination) {
-          const matched = NEARBY_HOSPITALS.find((h) =>
-            h.name.toLowerCase().includes(b.destination.toLowerCase()) ||
-            b.destination.toLowerCase().includes(h.shortName.toLowerCase())
-          );
-          if (matched) setSelectedHospital(matched);
-        }
+        // Determine actual pickup coordinates in priority order:
+        // 1) Backend DB: pickupLat/pickupLng
+        // 2) Cached active booking from request page: pickup.lat / pickup.lng
+        // 3) user_last_location: lat / lng
+        // 4) Live GPS
+        let pLat = b?.pickupLat ?? b?.pickup_lat ?? cached?.pickup?.lat ?? userLastLoc?.lat ?? null;
+        let pLng = b?.pickupLng ?? b?.pickup_lng ?? cached?.pickup?.lng ?? userLastLoc?.lng ?? null;
+        let pAddress = b?.pickupAddress ?? b?.pickup_address ?? cached?.pickup?.address ?? userLastLoc?.label ?? null;
 
-        const pLat = b.pickupLat ?? b.pickup_lat ?? null;
-        const pLng = b.pickupLng ?? b.pickup_lng ?? null;
-
-        if (pLat != null && pLng != null && !isNaN(Number(pLat)) && !isNaN(Number(pLng))) {
-          const pt = { lat: Number(pLat), lng: Number(pLng) };
-          setPatientPos(pt);
-          reverseGeocodePickup(pt.lat, pt.lng);
-        } else {
+        if (pLat == null || pLng == null) {
           const userGPS = await getUserCurrentLocation();
           if (userGPS) {
-            setPatientPos(userGPS);
-            reverseGeocodePickup(userGPS.lat, userGPS.lng);
+            pLat = userGPS.lat;
+            pLng = userGPS.lng;
+          } else {
+            pLat = 23.8103;
+            pLng = 90.4125;
           }
         }
-      } catch {
-        const userGPS = await getUserCurrentLocation();
-        const initialPt = userGPS || { lat: 23.8282, lng: 90.4163 };
+
+        const resolvedPickup = { lat: Number(pLat), lng: Number(pLng) };
+        setPatientPos(resolvedPickup);
+        if (pAddress) {
+          setPickupAddress(pAddress);
+        } else {
+          reverseGeocodePickup(resolvedPickup.lat, resolvedPickup.lng);
+        }
+
+        // Resolve Destination Hospital strictly from user's booking & pickup location:
+        const destName = b?.destinationAddress || b?.destination || cached?.destination?.name || '';
+        const destLat = b?.destinationLat || b?.destination_lat || cached?.destination?.lat || null;
+        const destLng = b?.destinationLng || b?.destination_lng || cached?.destination?.lng || null;
+
+        const localHospitals = getNearbyHospitals(resolvedPickup.lat, resolvedPickup.lng, pAddress, 10);
+        let targetHosp = null;
+
+        if (destLat != null && destLng != null && !isNaN(Number(destLat)) && !isNaN(Number(destLng))) {
+          targetHosp = {
+            id: cached?.destination?.id || 'target_hospital',
+            name: destName || 'Destination Emergency Hospital',
+            shortName: cached?.destination?.shortName || destName.split(',')[0],
+            lat: Number(destLat),
+            lng: Number(destLng),
+            hotline: cached?.destination?.hotline || '01711-234567',
+            emergency: cached?.destination?.emergency || '24/7 Emergency & Acute Trauma Center',
+            area: cached?.destination?.area || pAddress,
+          };
+          hasExplicitHospitalRef.current = true;
+        } else if (destName && !destName.toLowerCase().includes('nearest general') && !destName.toLowerCase().includes('nearest emergency')) {
+          targetHosp = TOP_HOSPITALS.find((h) =>
+            h.name.toLowerCase().includes(destName.toLowerCase()) ||
+            destName.toLowerCase().includes(h.shortName.toLowerCase()) ||
+            (h.id && destName.toLowerCase().includes(h.id.toLowerCase()))
+          ) || localHospitals.find((h) =>
+            h.name.toLowerCase().includes(destName.toLowerCase()) ||
+            destName.toLowerCase().includes(h.shortName.toLowerCase())
+          );
+          if (targetHosp) hasExplicitHospitalRef.current = true;
+        }
+
+        // If no hospital matched or was auto-triage, pick the closest hospital to patient's actual pickup location!
+        if (!targetHosp && localHospitals.length > 0) {
+          targetHosp = localHospitals[0];
+        }
+
+        if (targetHosp) {
+          setSelectedHospital(targetHosp);
+        }
+
         const fallbackBooking = {
-          id: id || 'active_trip',
-          status: 'En Route',
-          pickupAddress: 'Nikunja 2, Khilkhet, Dhaka',
-          destination: 'Kurmitola General Hospital',
-          driver: {
+          id: id || cached?.id || 'active_trip',
+          status: b?.status || cached?.status || 'En Route',
+          pickupAddress: pAddress || 'Patient Emergency Location',
+          destination: targetHosp ? targetHosp.name : (destName || 'Nearest Emergency Hospital'),
+          driver: b?.driver || {
             name: 'Assigned Driver',
             phone: '01942809157',
             rating: 4.9,
             vehicle_number: 'DHA-AMB-4421',
           },
         };
-        setBooking(fallbackBooking);
-        setPatientPos(initialPt);
-        reverseGeocodePickup(initialPt.lat, initialPt.lng);
+        setBooking(b || fallbackBooking);
+      } catch (err) {
+        if (err?.response?.status === 403) {
+          setAuthError(err.response?.data?.message || 'Access denied. You are not authorized to view or track this booking.');
+          setLoading(false);
+          return;
+        }
+        console.warn('Load booking error:', err);
       } finally {
         setLoading(false);
       }
@@ -302,11 +366,18 @@ export default function TrackingPage() {
         }
 
         if (reqData.destination) {
-          const matched = NEARBY_HOSPITALS.find((h) =>
-            h.name.toLowerCase().includes(reqData.destination.name?.toLowerCase() || '') ||
-            (reqData.destination.name || '').toLowerCase().includes(h.shortName.toLowerCase())
+          const destQuery = (reqData.destination.name || reqData.destination.address || '').toLowerCase();
+          const matched = nearbyHospitalsList.find((h) =>
+            h.name.toLowerCase().includes(destQuery) ||
+            destQuery.includes(h.shortName.toLowerCase())
+          ) || TOP_HOSPITALS.find((h) =>
+            h.name.toLowerCase().includes(destQuery) ||
+            destQuery.includes(h.shortName.toLowerCase())
           );
-          if (matched) setSelectedHospital(matched);
+          if (matched) {
+            hasExplicitHospitalRef.current = true;
+            setSelectedHospital(matched);
+          }
         }
 
         if (reqData.status === 'Heading to Hospital' || reqData.status === 'heading_to_hospital') {
@@ -328,21 +399,31 @@ export default function TrackingPage() {
       }
     });
 
-    // 3. Fallback to legacy live_tracking
+    // 3. Fallback to legacy live_tracking (ignore stale data > 50 km from patient)
     const unsubLegacy = subscribeToAmbulanceLocation(id, (liveData) => {
       if (liveData && liveData.lat != null && liveData.lng != null) {
-        setDriverPos({ lat: Number(liveData.lat), lng: Number(liveData.lng) });
+        const dLat = Number(liveData.lat);
+        const dLng = Number(liveData.lng);
+        setPatientPos((curPatient) => {
+          if (curPatient) {
+            const dist = calculateDistance(curPatient.lat, curPatient.lng, dLat, dLng);
+            if (dist != null && dist > 50) return curPatient; // Ignore stale test coordinates from another city
+          }
+          setDriverPos({ lat: dLat, lng: dLng });
+          return curPatient;
+        });
       }
     });
 
     // 4. Start user continuous location sharing to locations/{id}/user (Roadmap Step 5)
+    // Note: Do NOT overwrite patientPos with device GPS here, as it would replace the booked pickup spot!
     let watchId = null;
     if (typeof window !== 'undefined' && navigator?.geolocation) {
       watchId = navigator.geolocation.watchPosition(
         (pos) => {
           const uLat = pos.coords.latitude;
           const uLng = pos.coords.longitude;
-          setPatientPos({ lat: uLat, lng: uLng });
+          setUserCurrentPos({ lat: uLat, lng: uLng });
           updateUserLiveLocation(id, { lat: uLat, lng: uLng });
         },
         () => {},
@@ -426,7 +507,7 @@ export default function TrackingPage() {
     } else {
       // Phase 2: Patient/Driver -> Destination Hospital
       if (!selectedHospital) return;
-      const startPoint = driverPos || patientPos || { lat: 23.8282, lng: 90.4163 };
+      const startPoint = driverPos || patientPos || { lat: 23.8103, lng: 90.4125 };
       const targetKey = `hosp_${startPoint.lat?.toFixed?.(3)}_${startPoint.lng?.toFixed?.(3)}_${selectedHospital.id}`;
       if (lastRouteTargetRef.current === targetKey) return;
       lastRouteTargetRef.current = targetKey;
@@ -459,7 +540,7 @@ export default function TrackingPage() {
       targetPt = patientPos;
     } else {
       // Heading to Hospital
-      startPt = driverPos || patientPos || { lat: 23.8282, lng: 90.4163 };
+      startPt = driverPos || patientPos || { lat: 23.8103, lng: 90.4125 };
       targetPt = { lat: selectedHospital.lat, lng: selectedHospital.lng };
     }
 
@@ -593,19 +674,21 @@ export default function TrackingPage() {
   // Switch to Phase 2: Heading to Hospital
   const proceedToHospital = (hospital = selectedHospital) => {
     pauseLiveMovement();
+    hasExplicitHospitalRef.current = true;
     setTripPhase('hospital');
     setSelectedHospital(hospital);
     setBooking((prev) => ({ ...prev, status: 'Heading to Hospital', destination: hospital.name }));
 
     // Driver starts from patient position
-    const startPt = driverPos || patientPos || { lat: 23.8282, lng: 90.4163 };
+    const startPt = driverPos || patientPos || { lat: 23.8103, lng: 90.4125 };
     setDriverPos(startPt);
     lastRouteTargetRef.current = `hosp_${hospital.id}`;
     fetchRoadRoute(startPt, { lat: hospital.lat, lng: hospital.lng });
 
     // Update Firebase RTDB destination and ambulance status
-    updateDestinationHospital('active_trip', hospital);
-    updateAmbulanceLocation('active_trip', {
+    const tripKey = id || 'active_trip';
+    updateDestinationHospital(tripKey, hospital);
+    updateAmbulanceLocation(tripKey, {
       lat: startPt.lat,
       lng: startPt.lng,
       speed: 40,
@@ -627,6 +710,52 @@ export default function TrackingPage() {
       fetchRoadRoute(startDriver, patientPos);
     }
   };
+
+  // 1-Click Select / Dispatch Any Nearby Ambulance on the Map
+  const handleSelectAmbulance = useCallback((amb) => {
+    if (!amb) return;
+    pauseLiveMovement();
+    setSelectedAmbulanceUnit(amb);
+    const ambLat = amb.lat || amb.location?.lat;
+    const ambLng = amb.lng || amb.location?.lng;
+    if (ambLat && ambLng) {
+      const newPos = { lat: ambLat, lng: ambLng };
+      setDriverPos(newPos);
+      setBooking((prev) => ({
+        ...prev,
+        driver: {
+          name: amb.driver?.name || (typeof amb.driver === 'string' ? amb.driver : 'Assigned Driver'),
+          phone: amb.driver?.phone || '01942809157',
+          rating: amb.rating || 4.9,
+          vehicle_number: amb.vehicleNumber || 'DHA-AMB-4421',
+        },
+      }));
+      if (tripPhase === 'pickup' && patientPos) {
+        lastRouteTargetRef.current = '';
+        fetchRoadRoute(newPos, patientPos);
+      } else if (tripPhase === 'hospital' && selectedHospital) {
+        lastRouteTargetRef.current = '';
+        fetchRoadRoute(newPos, { lat: selectedHospital.lat, lng: selectedHospital.lng });
+      }
+      try {
+        updateDriverLiveLocation(id || 'active_trip', {
+          lat: ambLat,
+          lng: ambLng,
+          speed: 38,
+          heading: 0,
+          status: tripPhase === 'pickup' ? 'En Route' : 'Heading to Hospital',
+        });
+        updateAmbulanceLocation(id || 'active_trip', {
+          lat: ambLat,
+          lng: ambLng,
+          speed: 38,
+          heading: 0,
+          status: tripPhase === 'pickup' ? 'En Route' : 'Heading to Hospital',
+          source: `Unit ${amb.vehicleNumber} dispatched by user`,
+        });
+      } catch {}
+    }
+  }, [id, tripPhase, patientPos, selectedHospital, fetchRoadRoute]);
 
   useEffect(() => {
     return () => {
@@ -682,6 +811,36 @@ export default function TrackingPage() {
     );
   }
 
+  if (authError) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-gray-50 px-4">
+        <div className="max-w-md w-full bg-white rounded-2xl p-6 border border-rose-100 shadow-xl text-center space-y-4">
+          <div className="w-16 h-16 bg-rose-50 text-rose-600 rounded-full flex items-center justify-center mx-auto">
+            <AlertCircle size={32} />
+          </div>
+          <h2 className="text-xl font-bold text-gray-900">Unauthorized Booking Access</h2>
+          <p className="text-sm text-gray-600">
+            {authError}
+          </p>
+          <div className="pt-2 flex flex-col sm:flex-row gap-3">
+            <Link
+              href="/home"
+              className="flex-1 py-2.5 px-4 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-sm font-semibold transition-colors"
+            >
+              Back to Home
+            </Link>
+            <Link
+              href="/request"
+              className="flex-1 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold transition-colors shadow-md shadow-rose-200"
+            >
+              Request Ambulance
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const currentStep = STATUS_STEPS.indexOf(booking?.status ?? (tripPhase === 'hospital' ? 'Heading to Hospital' : 'En Route'));
 
   const mapCenter = (() => {
@@ -694,11 +853,13 @@ export default function TrackingPage() {
         hospitalLocation: selectedHospital,
       };
     }
+    const pLat = patientPos?.lat ?? 23.8103;
+    const pLng = patientPos?.lng ?? 90.4125;
     return {
-      pickupLat: patientPos ? patientPos.lat : 23.8282,
-      pickupLng: patientPos ? patientPos.lng : 90.4163,
-      driverLat: driverPos ? driverPos.lat : 23.8231,
-      driverLng: driverPos ? driverPos.lng : 90.4263,
+      pickupLat: pLat,
+      pickupLng: pLng,
+      driverLat: driverPos ? driverPos.lat : (pLat - 0.008),
+      driverLng: driverPos ? driverPos.lng : (pLng + 0.010),
       hospitalLocation: selectedHospital,
     };
   })();
@@ -797,7 +958,7 @@ export default function TrackingPage() {
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
-            {NEARBY_HOSPITALS.map((h) => {
+            {nearbyHospitals.map((h) => {
               const isSelected = selectedHospital.id === h.id;
               return (
                 <button
@@ -810,11 +971,69 @@ export default function TrackingPage() {
                       : 'border-gray-200 bg-gray-50/50 hover:bg-gray-100 text-gray-700'
                   }`}
                 >
-                  <div className="font-bold truncate text-[11px] leading-tight">{h.shortName}</div>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-bold truncate text-[11px] leading-tight">{h.shortName}</span>
+                    {h.distance != null && (
+                      <span className="text-[9.5px] font-bold text-emerald-700 bg-emerald-100/70 px-1.5 py-0.5 rounded-full shrink-0">
+                        {h.distance} km
+                      </span>
+                    )}
+                  </div>
                   <div className="text-[10px] text-gray-400 truncate mt-1">{h.area.split(',')[0]}</div>
                   {isSelected && (
                     <span className="text-[9px] font-bold text-emerald-700 mt-1 inline-block">✓ Active Route</span>
                   )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* ── Nearby Available Ambulance Fleet Selector (1-Click Switch / Dispatch) ── */}
+        <div className="bg-white p-3.5 rounded-2xl border border-gray-200/80 shadow-xs">
+          <div className="flex items-center justify-between mb-2.5">
+            <span className="text-xs font-bold text-gray-700 flex items-center gap-1.5">
+              <span className="text-rose-600 font-bold">🚑</span>
+              Nearby Ambulances in Area:
+            </span>
+            <span className="text-[11px] text-gray-400">Tap vehicle on map or below to select/dispatch</span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {nearbyAmbulances.slice(0, 4).map((amb) => {
+              const vNum = amb.vehicleNumber;
+              const isSelected = (booking?.driver?.vehicle_number === vNum) || (selectedAmbulanceUnit?.vehicleNumber === vNum);
+              return (
+                <button
+                  key={amb.id || amb._id}
+                  type="button"
+                  onClick={() => handleSelectAmbulance(amb)}
+                  className={`p-2.5 rounded-xl text-left border transition-all text-xs flex flex-col justify-between ${
+                    isSelected
+                      ? 'border-rose-500 bg-rose-50/80 text-rose-900 ring-2 ring-rose-200 shadow-xs'
+                      : 'border-gray-200 bg-gray-50/50 hover:bg-gray-100 text-gray-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-bold text-[11.5px] leading-tight flex items-center gap-1">
+                      <span>🚑</span>
+                      <span>{vNum}</span>
+                    </span>
+                    <span className="text-[9.5px] font-bold text-rose-700 bg-rose-100/70 px-1.5 py-0.5 rounded-full shrink-0">
+                      {amb.distance} km
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-gray-500 truncate mt-1">
+                    Driver: {typeof amb.driver === 'object' ? amb.driver?.name : amb.driver}
+                  </div>
+                  <div className="mt-1 flex items-center justify-between">
+                    <span className="text-[9.5px] font-semibold text-gray-400">{amb.type} Unit</span>
+                    {isSelected ? (
+                      <span className="text-[9px] font-bold text-rose-600">✓ Dispatched</span>
+                    ) : (
+                      <span className="text-[9px] font-bold text-blue-600 hover:underline">Select ➔</span>
+                    )}
+                  </div>
                 </button>
               );
             })}
@@ -906,32 +1125,47 @@ export default function TrackingPage() {
           </div>
         </div>
 
-        {/* Live GPS Status Bar */}
-        <div className="bg-white rounded-xl px-4 py-2.5 border border-gray-200/80 shadow-xs flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="font-semibold text-emerald-600 flex items-center gap-1">
-              🟢 {liveStreamStatus.active ? `Live Driver GPS: ${liveStreamStatus.source}` : 'Connected to Live Driver GPS'}
+        {/* Live Telemetry HUD Bar */}
+        <div className="bg-white rounded-2xl p-3.5 border border-gray-200/80 shadow-xs space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold text-emerald-700 flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-ping" />
+              <span>{liveStreamStatus.active ? `Live Telemetry Active • ${liveStreamStatus.source}` : 'Connected to Live Ambulance & Patient GPS'}</span>
             </span>
-          </div>
-
-          <div className="flex items-center gap-3.5 text-gray-600 text-[11px]">
-            {driverPos && (
-              <span>
-                Ambulance: <strong className="font-mono text-gray-900">{driverPos.lat.toFixed(4)}, {driverPos.lng.toFixed(4)}</strong>
+            {liveStreamStatus.lastUpdated && (
+              <span className="text-[11px] font-mono text-gray-400">
+                Updated: {liveStreamStatus.lastUpdated}
               </span>
             )}
-            <span>
-              Target: <strong className="text-gray-900 font-bold">{tripPhase === 'pickup' ? 'Patient' : selectedHospital.shortName}</strong>
-            </span>
-            <span>
-              Distance: <strong className="text-gray-900 font-bold">{displayDistance}</strong>
-            </span>
-            <span>
-              ETA: <strong className="text-gray-900 font-bold">{displayETA}</strong>
-            </span>
-            <span>
-              Speed: <strong className="text-gray-900 font-bold">{liveStreamStatus.speed || 38} km/h</strong>
-            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {/* Patient Live GPS */}
+            <div className="bg-blue-50/70 border border-blue-100 rounded-xl px-3 py-2">
+              <p className="text-[10px] font-bold text-blue-600 uppercase">📍 Patient Live GPS</p>
+              <p className="font-mono font-bold text-gray-900 text-[11.5px] mt-0.5">
+                {patientPos ? `${patientPos.lat.toFixed(4)}, ${patientPos.lng.toFixed(4)}` : 'Detecting...'}
+              </p>
+            </div>
+
+            {/* Ambulance Live GPS */}
+            <div className="bg-rose-50/70 border border-rose-100 rounded-xl px-3 py-2">
+              <p className="text-[10px] font-bold text-rose-600 uppercase">🚑 Ambulance Live GPS</p>
+              <p className="font-mono font-bold text-gray-900 text-[11.5px] mt-0.5">
+                {driverPos ? `${driverPos.lat.toFixed(4)}, ${driverPos.lng.toFixed(4)}` : 'Dispatching...'}
+                <span className="ml-1.5 text-emerald-700">• {liveStreamStatus.speed || 38} km/h</span>
+              </p>
+            </div>
+
+            {/* Target & Live ETA */}
+            <div className="bg-emerald-50/70 border border-emerald-100 rounded-xl px-3 py-2">
+              <p className="text-[10px] font-bold text-emerald-700 uppercase">
+                {tripPhase === 'pickup' ? '🎯 En Route to Patient' : `🏥 ${selectedHospital.shortName}`}
+              </p>
+              <p className="font-bold text-gray-900 text-[11.5px] mt-0.5">
+                {displayDistance} <span className="ml-1.5 text-emerald-700">• ETA: {displayETA}</span>
+              </p>
+            </div>
           </div>
         </div>
 
@@ -943,6 +1177,10 @@ export default function TrackingPage() {
             driverLat={mapCenter.driverLat}
             driverLng={mapCenter.driverLng}
             hospitalLocation={selectedHospital}
+            hospitals={nearbyHospitals}
+            onHospitalClick={proceedToHospital}
+            ambulances={nearbyAmbulances}
+            onAmbulanceClick={handleSelectAmbulance}
             route={roadRoute}
             phaseKey={`${tripPhase}-${selectedHospital.id}`}
             height="100%"
@@ -1078,13 +1316,13 @@ export default function TrackingPage() {
           </div>
         </div>
 
-        {/* Cancel Button if pending */}
-        {booking?.status === 'Pending' && (
+        {/* Cancel Button if cancellable */}
+        {['pending', 'accepted', 'en route', 'enroute'].includes(booking?.status?.toLowerCase()) && (
           <div className="flex justify-center mt-2">
             <button
               onClick={handleCancel}
               disabled={cancelling}
-              className="text-xs font-bold text-rose-600 hover:text-rose-700 border border-rose-300 hover:bg-rose-50 py-2 px-6 rounded-xl transition-all"
+              className="text-xs font-bold text-rose-600 hover:text-rose-700 border border-rose-300 hover:bg-rose-50 py-2 px-6 rounded-xl transition-all disabled:opacity-50"
             >
               {cancelling ? 'Cancelling…' : '✕ Cancel Request'}
             </button>

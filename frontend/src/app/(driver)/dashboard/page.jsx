@@ -43,12 +43,47 @@ export default function DriverDashboard() {
     };
   }, [on, off]);
 
-  // Real Firebase Realtime Database listener for incoming requests
+  // Real Firebase Realtime Database + localStorage fallback listener for incoming requests
   useEffect(() => {
     if (!isOnline) {
       setIncomingRequest(null);
       return;
     }
+
+    const loadLocalFallbackRequest = () => {
+      try {
+        const raw = localStorage.getItem('last_emergency_booking');
+        if (!raw) return;
+        const b = JSON.parse(raw);
+        if (b && b.id && !activeTrip) {
+          setIncomingRequest((prev) => prev || {
+            _id: b.id,
+            requestId: b.id,
+            patientName: b.patientName || 'Emergency Patient',
+            emergencyType: b.emergencyType || 'general',
+            requestMode: b.requestMode || (b.emergencyType === 'general' ? 'general' : 'emergency'),
+            estimatedFare: b.estimatedFare || null,
+            scheduledTime: b.scheduledTime || null,
+            pickupLocation: b.pickupAddress || 'Patient Live Location',
+            pickupCoords: { lat: Number(b.pickupLat || 23.8103), lng: Number(b.pickupLng || 90.4125) },
+            destination: b.destination || 'Nearest Emergency Hospital',
+            destinationCoords: (b.destinationLat && b.destinationLng)
+              ? { lat: Number(b.destinationLat), lng: Number(b.destinationLng) }
+              : null,
+            estimatedDistance: 1.4,
+            ambulanceType: b.ambulanceType || 'Basic',
+            user: { phone: b.phone || '+880 1700-000000' },
+            notes: b.notes || '',
+          });
+        }
+      } catch {}
+    };
+
+    loadLocalFallbackRequest();
+    const onStorage = (e) => {
+      if (e.key === 'last_emergency_booking') loadLocalFallbackRequest();
+    };
+    window.addEventListener('storage', onStorage);
 
     const unsubFirebase = subscribeToPendingRequests((requests) => {
       if (requests && requests.length > 0 && !activeTrip) {
@@ -58,9 +93,15 @@ export default function DriverDashboard() {
           requestId: topReq.requestId,
           patientName: topReq.patientDetails?.name || 'Emergency Patient',
           emergencyType: topReq.patientDetails?.emergencyType || 'General Emergency',
+          requestMode: topReq.patientDetails?.requestMode || (topReq.patientDetails?.emergencyType === 'general' ? 'general' : 'emergency'),
+          estimatedFare: topReq.patientDetails?.estimatedFare || null,
+          scheduledTime: topReq.patientDetails?.scheduledTime || null,
           pickupLocation: topReq.pickup?.address || 'Current Patient Location',
           pickupCoords: { lat: topReq.pickup?.lat || 23.8282, lng: topReq.pickup?.lng || 90.4163 },
           destination: topReq.destination?.name || 'Nearest General Hospital',
+          destinationCoords: (topReq.destination?.lat && topReq.destination?.lng)
+            ? { lat: Number(topReq.destination.lat), lng: Number(topReq.destination.lng) }
+            : null,
           estimatedDistance: 1.8,
           ambulanceType: topReq.patientDetails?.ambulanceType || 'Basic Life Support',
           user: { phone: topReq.patientDetails?.phone || '+880 1700-000000' },
@@ -69,7 +110,10 @@ export default function DriverDashboard() {
       }
     });
 
-    return () => unsubFirebase();
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      unsubFirebase();
+    };
   }, [isOnline, activeTrip]);
 
   const handleToggleOnline = async () => {
@@ -88,19 +132,52 @@ export default function DriverDashboard() {
     setAccepting(true);
     const reqId = incomingRequest.requestId || incomingRequest._id || 'active_trip';
 
+    const pLat = incomingRequest.pickupCoords?.lat;
+    const pLng = incomingRequest.pickupCoords?.lng;
+    const driverStartLat = typeof pLat === 'number' ? Number((pLat - 0.0075).toFixed(6)) : 23.8231;
+    const driverStartLng = typeof pLng === 'number' ? Number((pLng + 0.0085).toFixed(6)) : 90.4263;
+
     try {
-      // Roadmap Step 4: Driver accepts request via transaction
+      localStorage.setItem('driver_active_trip', JSON.stringify({
+        _id: reqId,
+        status: 'Accepted',
+        patientName: incomingRequest.patientName,
+        emergencyType: incomingRequest.emergencyType,
+        requestMode: incomingRequest.requestMode,
+        estimatedFare: incomingRequest.estimatedFare,
+        ambulanceType: incomingRequest.ambulanceType,
+        pickupLocation: incomingRequest.pickupLocation,
+        userLocation: incomingRequest.pickupCoords || { lat: driverStartLat + 0.0075, lng: driverStartLng - 0.0085 },
+        destination: incomingRequest.destination,
+        destinationHospital: incomingRequest.destinationCoords
+          ? { name: incomingRequest.destination, lat: incomingRequest.destinationCoords.lat, lng: incomingRequest.destinationCoords.lng }
+          : null,
+        userPhone: incomingRequest.user?.phone || '+880 1700-000000',
+        driverStart: { lat: driverStartLat, lng: driverStartLng },
+      }));
+    } catch {}
+
+    try {
+      // Roadmap Step 4: Driver accepts request via transaction using local coordinates near patient
       await acceptAmbulanceRequest(reqId, {
         uid: 'driver_dha_4421',
         name: 'Assigned Driver (Md. Rahim)',
         phone: '01942809157',
         vehicleNumber: 'DHA-AMB-4421',
         rating: 4.9,
+        lat: driverStartLat,
+        lng: driverStartLng,
       });
 
       await driverAPI.updateBookingStatus(reqId, 'Accepted');
     } catch (e) {
       console.warn('Accept booking error:', e);
+      if (e?.response?.status === 409) {
+        alert(e.response?.data?.message || 'This trip has already been accepted by another driver.');
+        setIncomingRequest(null);
+        setAccepting(false);
+        return;
+      }
     }
 
     setActiveTrip(incomingRequest);
@@ -202,11 +279,26 @@ export default function DriverDashboard() {
 
         {/* Incoming Request */}
         {incomingRequest && (
-          <div className="bg-white rounded-2xl border-2 border-primary-500 shadow-xl overflow-hidden animate-in fade-in slide-in-from-bottom">
-            {/* Urgent banner */}
-            <div className="bg-primary-600 text-white px-4 py-2 flex items-center gap-2">
-              <AlertCircle size={16} className="animate-pulse" />
-              <p className="font-bold text-sm">🚨 Incoming Emergency Request!</p>
+          <div className={`bg-white rounded-2xl border-2 shadow-xl overflow-hidden animate-in fade-in slide-in-from-bottom ${
+            incomingRequest.requestMode === 'general' ? 'border-blue-500' : 'border-primary-500'
+          }`}>
+            {/* Urgent / Standard banner */}
+            <div className={`text-white px-4 py-2 flex items-center justify-between ${
+              incomingRequest.requestMode === 'general' ? 'bg-blue-600' : 'bg-primary-600'
+            }`}>
+              <div className="flex items-center gap-2">
+                <AlertCircle size={16} className={incomingRequest.requestMode === 'general' ? '' : 'animate-pulse'} />
+                <p className="font-bold text-sm">
+                  {incomingRequest.requestMode === 'general'
+                    ? '🏥 Incoming General Transfer Request'
+                    : '🚨 Incoming Emergency SOS Request!'}
+                </p>
+              </div>
+              {incomingRequest.scheduledTime && (
+                <span className="text-[11px] bg-white/20 px-2 py-0.5 rounded-full font-semibold">
+                  📅 {new Date(incomingRequest.scheduledTime).toLocaleString()}
+                </span>
+              )}
             </div>
 
             <div className="p-5 space-y-3">

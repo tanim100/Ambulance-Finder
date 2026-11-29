@@ -9,6 +9,7 @@ const {
   cancelBooking,
 } = require('../controllers/bookingController');
 const { protect, requireDriver } = require('../middleware/auth');
+const { validatePagination } = require('../utils/pagination');
 
 const validate = (req, res, next) => {
   const errors = validationResult(req);
@@ -40,10 +41,18 @@ router.post(
 );
 
 // GET /api/bookings — get bookings (filtered by role)
-router.get('/', protect, getBookings);
+router.get('/', protect, validatePagination, getBookings);
 
 // GET /api/bookings/:id — get single booking
 router.get('/:id', protect, getBookingById);
+
+const statusSanitizer = (val) => {
+  if (!val) return val;
+  const s = String(val).trim().toLowerCase();
+  if (['enroute', 'en route', 'en-route', 'heading to hospital', 'headingtohospital'].includes(s)) return 'enroute';
+  if (['cancelled', 'canceled'].includes(s)) return 'cancelled';
+  return s;
+};
 
 // PUT /api/bookings/:id/status — update booking status (driver/admin)
 router.put(
@@ -52,14 +61,33 @@ router.put(
   requireDriver,
   [
     body('status')
-      .isIn(['accepted', 'enroute', 'arrived', 'completed', 'cancelled'])
+      .customSanitizer(statusSanitizer)
+      .isIn(['pending', 'accepted', 'enroute', 'arrived', 'completed', 'cancelled'])
       .withMessage('Valid status is required'),
   ],
   validate,
   updateBookingStatus
 );
 
-// DELETE /api/bookings/:id/cancel — cancel booking (user)
+// PATCH /api/bookings/:id/status — update booking status (driver/admin)
+router.patch(
+  '/:id/status',
+  protect,
+  requireDriver,
+  [
+    body('status')
+      .customSanitizer(statusSanitizer)
+      .isIn(['pending', 'accepted', 'enroute', 'arrived', 'completed', 'cancelled'])
+      .withMessage('Valid status is required'),
+  ],
+  validate,
+  updateBookingStatus
+);
+
+// Cancel booking (user/driver/admin) — supports DELETE, PATCH, POST, PUT
 router.delete('/:id/cancel', protect, cancelBooking);
+router.patch('/:id/cancel', protect, cancelBooking);
+router.post('/:id/cancel', protect, cancelBooking);
+router.put('/:id/cancel', protect, cancelBooking);
 
 module.exports = router;
