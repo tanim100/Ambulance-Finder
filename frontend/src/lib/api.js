@@ -4,14 +4,28 @@
 import axios from 'axios';
 import { getToken, removeToken } from './auth';
 
+const PRIVATE_LAN_HOST_REGEX =
+  /^(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})$/;
+
 const getBaseURL = () => {
+  const configured = process.env.NEXT_PUBLIC_API_URL;
+  const isConfiguredProd =
+    configured && !configured.includes('localhost') && !configured.includes('127.0.0.1');
+
+  // Always honor explicit production API URL (Vercel / Render / Railway / Custom domain)
+  if (isConfiguredProd) {
+    return configured;
+  }
+
+  // Local LAN mobile testing fallback (e.g., opening http://192.168.x.x:3000 on phone)
   if (typeof window !== 'undefined' && window.location.hostname) {
     const hostname = window.location.hostname;
-    if (hostname !== 'localhost' && hostname !== '127.0.0.1') {
+    if (PRIVATE_LAN_HOST_REGEX.test(hostname)) {
       return `http://${hostname}:5000/api`;
     }
   }
-  return process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000/api';
+
+  return configured || 'http://localhost:5000/api';
 };
 
 const api = axios.create({
@@ -22,15 +36,10 @@ const api = axios.create({
   },
 });
 
-// Request interceptor — attach JWT token and adapt to current hostname
+// Request interceptor — attach JWT token and preserve dynamic baseURL resolution
 api.interceptors.request.use(
   (config) => {
-    if (typeof window !== 'undefined' && window.location.hostname) {
-      const hostname = window.location.hostname;
-      if (hostname !== 'localhost' && hostname !== '127.0.0.1') {
-        config.baseURL = `http://${hostname}:5000/api`;
-      }
-    }
+    config.baseURL = getBaseURL();
     const token = getToken();
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
@@ -74,7 +83,7 @@ export const userAPI = {
 
 // Booking endpoints
 export const bookingAPI = {
-  create: (data) => api.post('/bookings', data),
+  create: (data, config = {}) => api.post('/bookings', data, config),
   getAll: (params) => api.get('/bookings', { params }),
   getById: (id) => api.get(`/bookings/${id}`),
   cancel: (id) => api.patch(`/bookings/${id}/cancel`),
@@ -111,4 +120,13 @@ export const adminAPI = {
   getBookings: (params) => api.get('/admin/bookings', { params }),
   getUsers: (params) => api.get('/admin/users', { params }),
   getReports: () => api.get('/admin/reports'),
+};
+
+// SMS & Push Notification endpoints
+export const notificationAPI = {
+  getAll: (params) => api.get('/notifications', { params }),
+  send: (data) => api.post('/notifications/send', data),
+  markAsRead: (id) => api.patch(`/notifications/${id}/read`),
+  markAllAsRead: () => api.patch('/notifications/read-all'),
+  remove: (id) => api.delete(`/notifications/${id}`),
 };

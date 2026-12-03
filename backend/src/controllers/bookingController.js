@@ -1,6 +1,7 @@
 const { sequelize, Booking, Ambulance, Driver, User } = require('../models');
 const { Op } = require('sequelize');
 const { getPaginationParams } = require('../utils/pagination');
+const { notifyBookingCreated, notifyBookingStatusUpdated } = require('../services/notificationService');
 
 /**
  * Finite State Machine for valid booking status transitions:
@@ -20,11 +21,100 @@ const VALID_STATUS_TRANSITIONS = {
   cancelled: [],
 };
 
+const ACTIVE_BOOKING_STATUSES = ['pending', 'accepted', 'enroute', 'arrived'];
+const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const recentIdempotencyKeys = new Map();
+
+/**
+ * Remove expired idempotency entries to bound memory usage
+ */
+const pruneExpiredIdempotencyKeys = (now = Date.now()) => {
+  for (const [key, entry] of recentIdempotencyKeys.entries()) {
+    if (now - entry.createdAt > IDEMPOTENCY_TTL_MS) {
+      recentIdempotencyKeys.delete(key);
+    }
+  }
+};
+
+/**
+ * Normalize text fields for reliable duplicate comparison
+ */
+const normalizeText = (value) => String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+/**
+ * Determine whether an existing active booking represents a duplicate of the incoming request
+ *
+ * @param {Object} existingBooking
+ * @param {Object} incoming
+ * @returns {boolean}
+ */
+const isDuplicateBookingMatch = (existingBooking, incoming) => {
+  if (!existingBooking || !incoming) return false;
+
+  const samePatient =
+    normalizeText(existingBooking.patientName) === normalizeText(incoming.patientName);
+  const sameEmergency =
+    normalizeText(existingBooking.emergencyType) === normalizeText(incoming.emergencyType);
+
+  if (!samePatient || !sameEmergency) return false;
+
+  const existingAddress = normalizeText(existingBooking.pickupAddress);
+  const incomingAddress = normalizeText(incoming.pickupAddress);
+  const sameAddress = Boolean(existingAddress && incomingAddress && existingAddress === incomingAddress);
+
+  const existingLat = parseFloat(existingBooking.pickupLat);
+  const existingLng = parseFloat(existingBooking.pickupLng);
+  const incomingLat = parseFloat(incoming.pickupLat);
+  const incomingLng = parseFloat(incoming.pickupLng);
+
+  const hasValidCoords =
+    !Number.isNaN(existingLat) &&
+    !Number.isNaN(existingLng) &&
+    !Number.isNaN(incomingLat) &&
+    !Number.isNaN(incomingLng);
+
+  // ~0.001 degrees is roughly 110 meters (accounts for minor GPS jitter)
+  const closeCoordinates =
+    hasValidCoords &&
+    Math.abs(existingLat - incomingLat) < 0.001 &&
+    Math.abs(existingLng - incomingLng) < 0.001;
+
+  return sameAddress || closeCoordinates;
+};
+
 /**
  * POST /api/bookings
- * Create a new booking (user) with concurrency control & double-booking prevention
+ * Create a new booking (user) with duplicate submission prevention & concurrency control
  */
 const createBooking = async (req, res, next) => {
+  pruneExpiredIdempotencyKeys();
+
+  const rawKey =
+    req.get('Idempotency-Key') ||
+    req.get('X-Idempotency-Key') ||
+    req.body?.idempotencyKey ||
+    req.body?.clientRequestId;
+  const idempotencyKey =
+    typeof rawKey === 'string' && rawKey.trim() ? rawKey.trim().slice(0, 128) : null;
+  const cacheKey = idempotencyKey ? `${req.user.id}:${idempotencyKey}` : null;
+
+  // Synchronous check before any async DB work prevents rapid double-click / replay races
+  if (cacheKey) {
+    const existingEntry = recentIdempotencyKeys.get(cacheKey);
+    if (existingEntry && Date.now() - existingEntry.createdAt <= IDEMPOTENCY_TTL_MS) {
+      return res.status(409).json({
+        success: false,
+        message: 'Duplicate booking submission detected. This request has already been received.',
+        data: existingEntry.bookingId ? { existingBookingId: existingEntry.bookingId } : null,
+      });
+    }
+    recentIdempotencyKeys.set(cacheKey, {
+      status: 'pending',
+      bookingId: null,
+      createdAt: Date.now(),
+    });
+  }
+
   const transaction = await sequelize.transaction();
   try {
     const {
@@ -35,6 +125,55 @@ const createBooking = async (req, res, next) => {
       notes,
       ambulanceId,
     } = req.body;
+
+    // Serialize concurrent booking creation requests from the same user
+    await User.findByPk(req.user.id, {
+      attributes: ['id'],
+      lock: transaction.LOCK.UPDATE,
+      transaction,
+    });
+
+    const pickupAddress = pickupLocation ? pickupLocation.address : 'Emergency Location';
+    const pickupLat = pickupLocation ? pickupLocation.lat : 0;
+    const pickupLng = pickupLocation ? pickupLocation.lng : 0;
+
+    // Check if the user already has an identical active booking in progress
+    const activeUserBookings = await Booking.findAll({
+      where: {
+        userId: req.user.id,
+        status: { [Op.in]: ACTIVE_BOOKING_STATUSES },
+      },
+      attributes: ['id', 'patientName', 'emergencyType', 'pickupAddress', 'pickupLat', 'pickupLng', 'status'],
+      lock: transaction.LOCK.UPDATE,
+      transaction,
+    });
+
+    const duplicateActiveBooking = activeUserBookings.find((b) =>
+      isDuplicateBookingMatch(b, {
+        patientName,
+        emergencyType,
+        pickupAddress,
+        pickupLat,
+        pickupLng,
+      })
+    );
+
+    if (duplicateActiveBooking) {
+      await transaction.rollback();
+      if (cacheKey) {
+        recentIdempotencyKeys.set(cacheKey, {
+          status: 'completed',
+          bookingId: duplicateActiveBooking.id,
+          createdAt: Date.now(),
+        });
+      }
+      return res.status(409).json({
+        success: false,
+        message:
+          'Duplicate booking submission prevented: an active booking already exists for this patient and pickup location.',
+        data: { existingBookingId: duplicateActiveBooking.id },
+      });
+    }
 
     let ambulance = null;
     let driverId = null;
@@ -50,6 +189,7 @@ const createBooking = async (req, res, next) => {
 
       if (!ambulance) {
         await transaction.rollback();
+        if (cacheKey) recentIdempotencyKeys.delete(cacheKey);
         return res.status(404).json({
           success: false,
           message: 'Requested ambulance not found',
@@ -59,6 +199,7 @@ const createBooking = async (req, res, next) => {
 
       if (ambulance.status !== 'available') {
         await transaction.rollback();
+        if (cacheKey) recentIdempotencyKeys.delete(cacheKey);
         return res.status(409).json({
           success: false,
           message: 'Requested ambulance is currently busy or already booked. Please choose another ambulance.',
@@ -70,7 +211,7 @@ const createBooking = async (req, res, next) => {
       const activeTrip = await Booking.findOne({
         where: {
           ambulanceId: ambulance.id,
-          status: { [Op.in]: ['pending', 'accepted', 'enroute', 'arrived'] },
+          status: { [Op.in]: ACTIVE_BOOKING_STATUSES },
         },
         lock: transaction.LOCK.UPDATE,
         transaction,
@@ -79,6 +220,7 @@ const createBooking = async (req, res, next) => {
       if (activeTrip) {
         await ambulance.update({ status: 'busy' }, { transaction });
         await transaction.rollback();
+        if (cacheKey) recentIdempotencyKeys.delete(cacheKey);
         return res.status(409).json({
           success: false,
           message: 'Requested ambulance is already assigned to an ongoing emergency trip.',
@@ -99,9 +241,9 @@ const createBooking = async (req, res, next) => {
         userId: req.user.id,
         ambulanceId: ambulance ? ambulance.id : null,
         driverId: driverId || null,
-        pickupAddress: pickupLocation ? pickupLocation.address : 'Emergency Location',
-        pickupLat: pickupLocation ? pickupLocation.lat : 0,
-        pickupLng: pickupLocation ? pickupLocation.lng : 0,
+        pickupAddress,
+        pickupLat,
+        pickupLng,
         destinationAddress: destinationLocation ? destinationLocation.address : null,
         destinationLat: destinationLocation ? destinationLocation.lat : null,
         destinationLng: destinationLocation ? destinationLocation.lng : null,
@@ -115,6 +257,14 @@ const createBooking = async (req, res, next) => {
 
     await transaction.commit();
 
+    if (cacheKey) {
+      recentIdempotencyKeys.set(cacheKey, {
+        status: 'completed',
+        bookingId: booking.id,
+        createdAt: Date.now(),
+      });
+    }
+
     const fullBooking = await Booking.findByPk(booking.id, {
       include: [
         { model: User, as: 'user', attributes: ['id', 'name', 'email', 'phone'] },
@@ -123,16 +273,19 @@ const createBooking = async (req, res, next) => {
       ],
     });
 
-    // Notify drivers in the area via Socket.io
+    // Notify drivers & dispatch admins via room-scoped Socket.io + trigger SMS & Push Alert notifications
     const io = req.app.get('io');
     if (io) {
-      io.emit('booking:new', {
+      io.to('drivers-pool').to('admin-dispatch').emit('booking:new', {
         bookingId: booking.id,
         patientName,
         emergencyType,
         pickupLocation,
       });
     }
+    notifyBookingCreated(io, fullBooking).catch((err) =>
+      console.warn('[Notification hook createBooking]', err.message)
+    );
 
     return res.status(201).json({
       success: true,
@@ -140,6 +293,7 @@ const createBooking = async (req, res, next) => {
       data: { booking: fullBooking },
     });
   } catch (error) {
+    if (cacheKey) recentIdempotencyKeys.delete(cacheKey);
     if (transaction && !transaction.finished) {
       await transaction.rollback();
     }
@@ -439,7 +593,7 @@ const updateBookingStatus = async (req, res, next) => {
       ],
     });
 
-    // Emit real-time status update to booking room
+    // Emit real-time status update to booking room + dispatch SMS & Push Alert
     const io = req.app.get('io');
     if (io) {
       io.to(`booking-${booking.id}`).emit('booking:status', {
@@ -448,6 +602,9 @@ const updateBookingStatus = async (req, res, next) => {
         updatedAt: new Date().toISOString(),
       });
     }
+    notifyBookingStatusUpdated(io, updatedBooking, status || normalizedStatus).catch((err) =>
+      console.warn('[Notification hook updateBookingStatus]', err.message)
+    );
 
     return res.status(200).json({
       success: true,
@@ -550,11 +707,14 @@ const cancelBooking = async (req, res, next) => {
         status: 'cancelled',
         updatedAt: new Date().toISOString(),
       });
-      io.emit('booking:cancelled', {
+      io.to('drivers-pool').to('admin-dispatch').emit('booking:cancelled', {
         bookingId: booking.id,
         updatedAt: new Date().toISOString(),
       });
     }
+    notifyBookingStatusUpdated(io, booking, 'cancelled').catch((err) =>
+      console.warn('[Notification hook cancelBooking]', err.message)
+    );
 
     return res.status(200).json({
       success: true,
@@ -575,4 +735,5 @@ module.exports = {
   getBookingById,
   updateBookingStatus,
   cancelBooking,
+  isDuplicateBookingMatch,
 };

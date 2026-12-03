@@ -42,6 +42,7 @@ import {
   completeOrCancelTrip,
 } from '@/lib/firebaseTracking';
 import { getNearbyHospitals, fetchRealNearbyHospitals } from '@/lib/hospitalData';
+import { dispatchAlert } from '@/lib/notifications';
 
 const MapView = dynamic(() => import('@/components/map/MapView'), {
   ssr: false,
@@ -542,26 +543,66 @@ export default function DriverActivePage() {
     const nextStatus = TRIP_STATUSES[currentIdx + 1];
     setUpdating(true);
     try {
-      await driverAPI.updateBookingStatus(tripIdParam, nextStatus);
-    } catch {}
-    setTrip((t) => ({ ...t, status: nextStatus }));
+      try {
+        await driverAPI.updateBookingStatus(tripIdParam, nextStatus);
+      } catch {}
+      setTrip((t) => ({ ...t, status: nextStatus }));
 
-    // Sync status + location atomically to Firebase RTDB & BroadcastChannel
-    await updateRequestStatus(tripIdParam, nextStatus);
-    const updatedLoc =
-      nextStatus === 'Heading to Hospital' && trip.userLocation
-        ? { ...activeLoc, lat: trip.userLocation.lat, lng: trip.userLocation.lng, speed: 40 }
-        : activeLoc;
-    if (nextStatus === 'Heading to Hospital' && trip.userLocation) {
-      setActiveLoc(updatedLoc);
-    }
-    broadcastLocation(updatedLoc, nextStatus, true);
+      // Sync status + location atomically to Firebase RTDB & BroadcastChannel
+      await updateRequestStatus(tripIdParam, nextStatus);
+      const updatedLoc =
+        nextStatus === 'Heading to Hospital' && trip.userLocation
+          ? { ...activeLoc, lat: trip.userLocation.lat, lng: trip.userLocation.lng, speed: 40 }
+          : activeLoc;
+      if (nextStatus === 'Heading to Hospital' && trip.userLocation) {
+        setActiveLoc(updatedLoc);
+      }
+      broadcastLocation(updatedLoc, nextStatus, true);
 
-    if (nextStatus === 'Completed') {
-      setCompleted(true);
-      completeOrCancelTrip(tripIdParam, 'completed');
+      // Fire live SMS & Push Alert to patient & control room on every status transition
+      const statusAlertMap = {
+        'En Route': {
+          type: 'enroute',
+          title: '🚨 Ambulance En Route to Pickup',
+          message: `Unit ${trip.vehicleNumber} is heading to ${trip.pickupLocation} with siren priority.`,
+        },
+        Arrived: {
+          type: 'arrived',
+          title: '📍 Ambulance Arrived at Pickup Point!',
+          message: `Unit ${trip.vehicleNumber} has arrived outside ${trip.pickupLocation}. Patient ready for boarding.`,
+        },
+        'Heading to Hospital': {
+          type: 'hospital',
+          title: '🏥 Patient Boarded ➔ Heading to ER',
+          message: `Unit ${trip.vehicleNumber} is transporting ${trip.patientName} to ${trip.destination || 'Nearest Hospital ER'}.`,
+        },
+        Completed: {
+          type: 'completed',
+          title: '✅ Trip Completed Safely at ER',
+          message: `${trip.patientName} safely delivered to ${trip.destination || 'Hospital ER'}.`,
+        },
+      };
+      const alertInfo = statusAlertMap[nextStatus];
+      if (alertInfo) {
+        dispatchAlert({
+          channel: 'both',
+          type: alertInfo.type,
+          title: alertInfo.title,
+          message: alertInfo.message,
+          recipientPhone: trip.userPhone || '+880 1700-000000',
+          bookingId: tripIdParam,
+          link: `/tracking/${tripIdParam}`,
+          syncBackend: false,
+        });
+      }
+
+      if (nextStatus === 'Completed') {
+        setCompleted(true);
+        await completeOrCancelTrip(tripIdParam, 'completed');
+      }
+    } finally {
+      setUpdating(false);
     }
-    setUpdating(false);
   };
 
   const getActionLabel = () => {

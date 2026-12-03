@@ -8,38 +8,54 @@ const ambulanceRoutes = require('./routes/ambulances');
 const bookingRoutes = require('./routes/bookings');
 const driverRoutes = require('./routes/drivers');
 const adminRoutes = require('./routes/admin');
+const notificationRoutes = require('./routes/notifications');
 
 // Middleware imports
 const errorHandler = require('./middleware/errorHandler');
+const { createCorsOptions, securityHeaders, apiLimiter } = require('./middleware/security');
+const { sequelize } = require('./config/db');
 
 const app = express();
 
+// ─── Trust Reverse Proxy (Render, Railway, Nginx, Docker) ────────────────────
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+
+// ─── Security Headers ────────────────────────────────────────────────────────
+app.use(securityHeaders);
+
 // ─── CORS ────────────────────────────────────────────────────────────────────
-app.use(
-  cors({
-    origin: (origin, callback) => callback(null, true),
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
-    credentials: true,
-  })
-);
+app.use(cors(createCorsOptions()));
 
-// ─── Body Parsers ─────────────────────────────────────────────────────────────
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+// ─── Body Parsers (bounded to prevent memory DoS) ────────────────────────────
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
-// ─── Health Check ─────────────────────────────────────────────────────────────
-app.get('/api/health', (req, res) => {
-  res.status(200).json({
-    success: true,
-    message: 'Ambulance Finder API is running',
+// ─── Health & Readiness Check ────────────────────────────────────────────────
+app.get('/api/health', async (req, res) => {
+  let dbStatus = 'connected';
+  try {
+    await sequelize.authenticate();
+  } catch {
+    dbStatus = 'disconnected';
+  }
+
+  const healthy = dbStatus === 'connected';
+  res.status(healthy ? 200 : 503).json({
+    success: healthy,
+    message: healthy ? 'Ambulance Finder API is running' : 'Database unavailable',
     data: {
+      status: healthy ? 'ok' : 'degraded',
+      database: dbStatus,
       timestamp: new Date().toISOString(),
-      uptime: process.uptime(),
+      uptime: Math.round(process.uptime()),
       environment: process.env.NODE_ENV || 'development',
     },
   });
 });
+
+// ─── Global API Rate Limiter ─────────────────────────────────────────────────
+app.use('/api', apiLimiter);
 
 // ─── API Routes ───────────────────────────────────────────────────────────────
 app.use('/api/auth', authRoutes);
@@ -48,6 +64,7 @@ app.use('/api/bookings', bookingRoutes);
 app.use('/api/drivers', driverRoutes);
 app.use('/api/driver', driverRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/notifications', notificationRoutes);
 
 // ─── 404 Handler ──────────────────────────────────────────────────────────────
 app.use((req, res) => {

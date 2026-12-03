@@ -11,6 +11,7 @@ import Input from '@/components/ui/Input';
 import Select from '@/components/ui/Select';
 import { Plus, Edit2, Trash2, Search, ChevronLeft, Star } from 'lucide-react';
 import { driverAPI } from '@/lib/api';
+import { usePersistedFilter } from '@/hooks/usePersistedFilter';
 
 const MOCK_DRIVERS = [
   { _id: 'd1', name: 'Rahim Ahmed',   email: 'rahim@amb.com',  license: 'DL-12345', ambulance: 'AMB-001', isOnline: true,  rating: 4.8, totalTrips: 234 },
@@ -24,7 +25,7 @@ const EMPTY_FORM = { name: '', email: '', phone: '', license: '', ambulance: '' 
 
 export default function AdminDriversPage() {
   const [drivers, setDrivers] = useState(MOCK_DRIVERS);
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = usePersistedFilter('filters:admin-drivers:search', '', { paramName: 'q' });
   const [modalOpen, setModalOpen] = useState(false);
   const [editTarget, setEditTarget] = useState(null);
   const [form, setForm] = useState(EMPTY_FORM);
@@ -65,9 +66,10 @@ export default function AdminDriversPage() {
       } else {
         setDrivers((prev) => [...prev, { _id: Date.now().toString(), isOnline: false, rating: 0, totalTrips: 0, ...form }]);
       }
+    } finally {
+      setSaving(false);
+      setModalOpen(false);
     }
-    setSaving(false);
-    setModalOpen(false);
   };
 
   const handleDelete = async (id) => {
